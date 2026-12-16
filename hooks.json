@@ -1,0 +1,49 @@
+{
+  "agy-peri-telemetry": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bin\\agy-peri-hook.exe",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "bin\\agy-peri-hook.exe",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bin\\agy-peri-hook.exe",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bin\\agy-peri-hook.exe",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bin\\agy-peri-hook.exe",
+        "timeout": 5
+      }
+    ]
+  }
+}

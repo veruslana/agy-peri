@@ -1,0 +1,13 @@
+# Build outputs & downloaded SDK artifacts
+bin/*.exe
+bin/*.dll
+bin/*.pdb
+vendor/webview2/*.nupkg
+vendor/webview2/extracted/
+.peri-userdata/
+*.user
+*.log
+
+# OS
+Thumbs.db
+.DS_Store

@@ -1,0 +1,13 @@
+{
+  "id": "peri-aurora",
+  "name": "极光磨砂",
+  "names": {
+    "zh-CN": "极光磨砂",
+    "en": "Aurora"
+  },
+  "author": "Peri",
+  "version": "0.1.0",
+  "type": "capsule",
+  "theme": "light",
+  "description": "Luminous frosted-glass light capsule tailored for bright wallpapers."
+}

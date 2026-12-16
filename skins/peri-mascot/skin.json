@@ -1,0 +1,51 @@
+{
+  "id": "peri-mascot",
+  "name": "Peri",
+  "names": {
+    "zh-CN": "Peri",
+    "en": "Peri"
+  },
+  "author": "Peri",
+  "version": "0.2.0",
+  "type": "character",
+  "theme": "dark",
+  "description": "Official animated 4-frame chibi mascot Peri (blinking, typing, celebrating, waving) with full 32-bit transparent alpha.",
+  "states": {
+    "idle": {
+      "sheet": "idle_strip.png",
+      "frames": 4,
+      "fps": 4.5,
+      "pattern": [0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 1, 2, 1, 3]
+    },
+    "thinking": {
+      "sheet": "working_strip.png",
+      "frames": 4,
+      "fps": 5.5,
+      "pattern": [0, 1, 3, 1, 0, 1, 3, 0, 1, 2, 3]
+    },
+    "working": {
+      "sheet": "working_strip.png",
+      "frames": 4,
+      "fps": 6,
+      "pattern": [0, 1, 3, 1, 0, 1, 2, 3, 1, 0]
+    },
+    "done": {
+      "sheet": "done_strip.png",
+      "frames": 4,
+      "fps": 4,
+      "pattern": [0, 0, 1, 1, 2, 3, 3, 0]
+    },
+    "waiting": {
+      "sheet": "waiting_strip.png",
+      "frames": 4,
+      "fps": 5,
+      "pattern": [0, 1, 3, 1, 0, 1, 2, 3, 1]
+    },
+    "error": {
+      "sheet": "waiting_strip.png",
+      "frames": 4,
+      "fps": 6,
+      "pattern": [0, 1, 3, 1, 2, 3]
+    }
+  }
+}

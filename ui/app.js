@@ -1,0 +1,1226 @@
+(() => {
+  const TOOL_BADGES = {
+    run_command: "CMD",
+    edit_file: "EDIT",
+    write_file: "WRITE",
+    read_file: "READ",
+    search_web: "WEB",
+    invoke_subagent: "AGENT",
+    run_workflow: "FLOW",
+    ask_question: "ASK",
+    browser: "WEB",
+    update_focus: "PLAN",
+    update_steps: "STEP"
+  };
+
+  const MILESTONE_CHOICES = [3, 5, 10, 15, 20];
+
+  const state = {
+    config: {
+      VisibilityMode: "auto",
+      SkinId: "peri-obsidian",
+      Language: "zh-CN",
+      Muted: false,
+      Milestones: [5, 10, 20]
+    },
+    skins: [],
+    locales: [],
+    agyWindows: [],
+    activeSkin: null,
+    agyForeground: false,
+    sessions: new Map(),
+    selectedSessionId: null,
+    morphPhase: "collapsed", // collapsed | expanded | collapsing
+    settingsOpen: false,
+    lastCharAssetKey: "",
+    spriteAnimTimer: null,
+    lastActivityReported: null,
+    audioCtx: null
+  };
+
+  // DOM refs
+  const $ = (id) => document.getElementById(id);
+  const elShell = $("periShell");
+  const elCapsule = $("capsule");
+  const elCapsuleRipple = $("capsuleRipple");
+  const elCapsuleLabel = $("capsuleLabel");
+  const elCapsuleTimer = $("capsuleTimer");
+  const elCapsuleSub = $("capsuleSub");
+  const elMultiBadge = $("multiBadge");
+  const elWaveBars = $("waveBars");
+  const elQuickReturn = $("quickReturnBtn");
+
+  const elCharStage = $("characterStage");
+  const elCharVisual = $("charVisual");
+  const elCharPill = $("charPill");
+  const elCharSpeech = $("charSpeech");
+  const elCharLabel = $("charLabel");
+  const elCharTimer = $("charTimer");
+
+  const elCard = $("card");
+  const elMainView = $("mainView");
+  const elSettingsView = $("settingsView");
+  const elCardStatePill = $("cardStatePill");
+  const elBtnMute = $("btnMute");
+  const elBtnMode = $("btnMode");
+  const elBtnSettings = $("btnSettings");
+  const elBtnHide = $("btnHide");
+  const elBtnBackMain = $("btnBackMain");
+  const elBtnHideSettings = $("btnHideSettings");
+  const elSettingsBackText = $("settingsBackText");
+  const elSettingsTitleText = $("settingsTitleText");
+  const elTileWork = $("tileWork");
+  const elTileWait = $("tileWait");
+  const elTileWorkLabel = $("tileWorkLabel");
+  const elTileWaitLabel = $("tileWaitLabel");
+  const elWorkTimerVal = $("workTimerVal");
+  const elWorkTimerSub = $("workTimerSub");
+  const elWaitTimerVal = $("waitTimerVal");
+  const elWaitTimerSub = $("waitTimerSub");
+  const elActivityBadge = $("activityBadge");
+  const elActivityText = $("activityText");
+  const elStepBarWrap = $("stepBarWrap");
+  const elStepBarFill = $("stepBarFill");
+  const elHistoryRow = $("historyRow");
+  const elWindowsBox = $("windowsBox");
+  const elWindowsHeader = $("windowsHeader");
+  const elWindowsList = $("windowsList");
+  const elCtrlSkinTag = $("ctrlSkinTag");
+  const elCtrlRemindTag = $("ctrlRemindTag");
+  const elCtrlLangTag = $("ctrlLangTag");
+  const elCtrlModeTag = $("ctrlModeTag");
+  const elSkinPills = $("skinPills");
+  const elMilestonePills = $("milestonePills");
+  const elLangPills = $("langPills");
+  const elBtnModeAutoOpt = $("btnModeAutoOpt");
+  const elBtnModeAlwaysOpt = $("btnModeAlwaysOpt");
+  const elBtnSkinsDir = $("btnSkinsDir");
+  const elBtnFocusAgy = $("btnFocusAgy");
+  const elBtnFocusAgyText = $("btnFocusAgyText");
+
+  function postHost(payload) {
+    if (window.chrome && window.chrome.webview) {
+      window.chrome.webview.postMessage(payload);
+    }
+  }
+
+  // ================= I18N ENGINE =================
+  function getActiveLocaleObj() {
+    const lang = state.config.Language || "zh-CN";
+    return (
+      state.locales.find((l) => l.id === lang) ||
+      state.locales.find((l) => l.id === "zh-CN") ||
+      state.locales[0] ||
+      null
+    );
+  }
+
+  function getFallbackLocaleObj() {
+    return state.locales.find((l) => l.id === "en") || state.locales[0] || null;
+  }
+
+  function t(key, vars) {
+    const active = getActiveLocaleObj();
+    const fallback = getFallbackLocaleObj();
+    let str =
+      (active && active.strings && active.strings[key]) ||
+      (fallback && fallback.strings && fallback.strings[key]) ||
+      key;
+    if (vars) {
+      for (const k of Object.keys(vars)) {
+        str = str.replace(new RegExp("\\{" + k + "\\}", "g"), String(vars[k]));
+      }
+    }
+    return str;
+  }
+
+  function getToolLabel(toolName) {
+    if (!toolName) return "";
+    const k = "tool_" + toolName;
+    const translated = t(k);
+    return translated === k ? toolName : translated;
+  }
+
+  function getSkinDisplayName(skin) {
+    const lang = state.config.Language || "zh-CN";
+    if (skin.names && typeof skin.names === "object") {
+      if (skin.names[lang]) return skin.names[lang];
+      const baseLang = lang.split("-")[0];
+      if (skin.names[baseLang]) return skin.names[baseLang];
+      if (skin.names.en) return skin.names.en;
+    }
+    return skin.name || skin.id;
+  }
+
+  function applyStaticLocale() {
+    elBtnMute.title = t("btnMuteTitle");
+    elBtnMode.title = t("btnModeTitle");
+    elBtnSettings.title = t("btnSettingsTitle");
+    elBtnHide.title = t("btnHideTitle");
+    elBtnHideSettings.title = t("btnHideTitle");
+    elCapsule.title = t("capsuleTooltip");
+    elCharStage.title = t("capsuleTooltip");
+    elQuickReturn.title = t("btnFocusAgy");
+    elTileWorkLabel.textContent = t("tileWorkLabel");
+    elTileWaitLabel.textContent = t("tileWaitLabel");
+    elSettingsBackText.textContent = t("settingsBack");
+    elSettingsTitleText.textContent = t("settingsTitle");
+    elCtrlSkinTag.textContent = t("ctrlSkin");
+    elCtrlRemindTag.textContent = t("ctrlRemind");
+    elCtrlLangTag.textContent = t("ctrlLang");
+    elCtrlModeTag.textContent = t("ctrlMode");
+    elBtnModeAutoOpt.textContent = t("modeAutoDesc");
+    elBtnModeAlwaysOpt.textContent = t("modeAlwaysDesc");
+    elBtnSkinsDir.textContent = t("btnCustomChar");
+    elBtnSkinsDir.title = t("btnCustomCharTitle");
+    elBtnFocusAgyText.textContent = t("btnFocusAgy");
+    renderSkinPills();
+    renderLangPills();
+    renderWindowsBox();
+  }
+
+  function setSettingsOpen(open) {
+    state.settingsOpen = !!open;
+    elMainView.classList.toggle("hidden", state.settingsOpen);
+    elSettingsView.classList.toggle("hidden", !state.settingsOpen);
+    elBtnSettings.classList.toggle("active", state.settingsOpen);
+    if (state.morphPhase === "expanded") {
+      requestAnimationFrame(() => reportHitRect(true));
+    }
+  }
+
+  function renderLangPills() {
+    elLangPills.innerHTML = "";
+    for (const loc of state.locales) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mini-pill" + (state.config.Language === loc.id ? " active" : "");
+      btn.textContent = loc.name || loc.id;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.config.Language = loc.id;
+        applyStaticLocale();
+        renderAll();
+        postHost({ type: "updateConfig", language: loc.id });
+      });
+      elLangPills.appendChild(btn);
+    }
+  }
+
+  function formatDuration(ms) {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    const pad = (n) => (n < 10 ? "0" + n : "" + n);
+    if (h > 0) return `${h}:${pad(m)}:${pad(s)}`;
+    return `${pad(m)}:${pad(s)}`;
+  }
+
+  function playChime(kind) {
+    if (state.config.Muted) return;
+    try {
+      if (!state.audioCtx) {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        state.audioCtx = new Ctx();
+      }
+      const ctx = state.audioCtx;
+      if (ctx.state === "suspended") ctx.resume();
+
+      const now = ctx.currentTime;
+      const notes =
+        kind === "done"
+          ? [
+              { f: 587.33, t: 0, d: 0.42, g: 0.08 },
+              { f: 880.0, t: 0.09, d: 0.55, g: 0.075 }
+            ]
+          : [
+              { f: 523.25, t: 0, d: 0.25, g: 0.06 },
+              { f: 659.25, t: 0.14, d: 0.35, g: 0.06 }
+            ];
+
+      for (const n of notes) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(n.f, now + n.t);
+        gain.gain.setValueAtTime(0.0001, now + n.t);
+        gain.gain.exponentialRampToValueAtTime(n.g, now + n.t + 0.018);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + n.t + n.d);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + n.t);
+        osc.stop(now + n.t + n.d + 0.02);
+      }
+    } catch (_) {}
+  }
+
+  function triggerRippleAndNudge() {
+    elCapsuleRipple.classList.remove("burst");
+    void elCapsuleRipple.offsetWidth;
+    elCapsuleRipple.classList.add("burst");
+
+    elShell.classList.remove("nudge");
+    void elShell.offsetWidth;
+    elShell.classList.add("nudge");
+  }
+
+  function getOrCreateSession(id, host) {
+    const sid = id || "default";
+    if (!state.sessions.has(sid)) {
+      state.sessions.set(sid, {
+        id: sid,
+        host: host || "local",
+        phase: "idle",
+        prompt: "",
+        focusText: "",
+        responsePreview: "",
+        stepsDone: 0,
+        stepsTotal: 0,
+        currentStep: "",
+        toolName: "",
+        toolDetail: "",
+        detailKind: "",
+        invocationNum: 0,
+        errorText: "",
+        stepCount: 0,
+        workStartMs: 0,
+        lastWorkMs: 0,
+        doneAtMs: 0,
+        seen: true,
+        firedMilestones: new Set(),
+        history: [],
+        updatedAt: Date.now()
+      });
+    }
+    const s = state.sessions.get(sid);
+    if (host) s.host = host;
+    return s;
+  }
+
+  function handleHookEvent(ev) {
+    if (!ev) return;
+    const now = Date.now();
+    const host = ev.host ? String(ev.host).trim() : "local";
+    const s = getOrCreateSession(ev.conversationId, host);
+    s.updatedAt = now;
+
+    if (ev.lastUserInput) {
+      s.prompt = ev.lastUserInput;
+    }
+    if (ev.focusText) {
+      s.focusText = ev.focusText;
+    }
+    if (ev.responsePreview) {
+      s.responsePreview = ev.responsePreview;
+    }
+    if (ev.stepsTotal) {
+      s.stepsTotal = Number(ev.stepsTotal) || 0;
+      s.stepsDone = Number(ev.stepsDone) || 0;
+      if (ev.currentStep) s.currentStep = ev.currentStep;
+    }
+
+    const name = ev.hookEventName || "";
+
+    if (name === "SessionStart") {
+      s.phase = "idle";
+      s.detailKind = "ready";
+    } else if (name === "PreInvocation") {
+      const invNum = Number(ev.invocationNum || 0);
+      if (s.phase !== "thinking" && s.phase !== "working" || invNum === 0) {
+        s.workStartMs = now;
+        s.stepCount = 0;
+        s.history = [];
+        s.focusText = "";
+        s.responsePreview = "";
+        s.stepsDone = 0;
+        s.stepsTotal = 0;
+        s.currentStep = "";
+      }
+      s.phase = "thinking";
+      s.doneAtMs = 0;
+      s.seen = false;
+      s.firedMilestones.clear();
+      s.invocationNum = invNum;
+      // Preserve last meaningful focus/step/response instead of overwriting with generic noise!
+      s.detailKind = "";
+    } else if (name === "PreToolUse") {
+      if (!s.workStartMs) s.workStartMs = now;
+      s.phase = "working";
+      s.doneAtMs = 0;
+      s.seen = false;
+      s.stepCount += 1;
+      const tName = ev.toolName || "tool";
+      // Don't overwrite the displayed tool action with meta progress tools
+      if (tName !== "update_focus" && tName !== "update_steps") {
+        s.toolName = tName;
+        s.toolDetail = ev.toolDetail || "";
+        s.history.unshift({ toolName: s.toolName, detail: s.toolDetail });
+        if (s.history.length > 4) s.history.pop();
+      }
+      s.detailKind = "";
+    } else if (name === "PostToolUse") {
+      if (ev.error) {
+        s.phase = "error";
+        s.errorText = String(ev.error);
+        s.detailKind = "error";
+      } else if (s.phase === "working") {
+        // Stay visually active & keep the last meaningful stage summary rather than flashing "processing..."
+        s.phase = "thinking";
+        s.detailKind = "";
+      }
+    } else if (name === "Stop") {
+      const wasActive = s.phase === "thinking" || s.phase === "working" || s.phase === "error";
+      if (s.workStartMs > 0) {
+        s.lastWorkMs = Math.max(1000, now - s.workStartMs);
+      }
+      s.phase = "done";
+      s.doneAtMs = now;
+      s.firedMilestones.clear();
+      // Only mark seen if the matching window is currently active in foreground
+      const matchingWin = findMatchingWindowForHost(s.host);
+      s.seen = matchingWin ? !!matchingWin.active : state.agyForeground;
+      s.toolName = "";
+      s.detailKind = "";
+
+      if (wasActive && !s.seen) {
+        playChime("done");
+        triggerRippleAndNudge();
+      }
+    }
+
+    state.selectedSessionId = s.id;
+    renderAll();
+  }
+
+  function findMatchingWindowForHost(host) {
+    if (!Array.isArray(state.agyWindows) || state.agyWindows.length === 0) return null;
+    const h = (host || "local").toLowerCase();
+    if (h === "local") {
+      return state.agyWindows.find((w) => !w.hostType || w.hostType === "local") || null;
+    }
+    return (
+      state.agyWindows.find(
+        (w) => w.hostName && String(w.hostName).toLowerCase() === h
+      ) || null
+    );
+  }
+
+  function findBestSessionForWindow(w) {
+    const isRemote = w.hostType && w.hostType !== "local";
+    const targetHost = isRemote ? String(w.hostName || "").toLowerCase() : "local";
+    let best = null;
+    for (const s of state.sessions.values()) {
+      const sh = (s.host || "local").toLowerCase();
+      if (sh !== targetHost) continue;
+      if (!best || s.updatedAt > best.updatedAt) best = s;
+    }
+    return best;
+  }
+
+  function runDemo(phase) {
+    const now = Date.now();
+    const s = getOrCreateSession("demo-session", "local");
+    s.updatedAt = now;
+    s.prompt =
+      state.config.Language === "en"
+        ? "Polish Peri morph animation & multi-UI view"
+        : "优化 Peri 悬浮胶囊展开动效与多窗口计时";
+
+    if (phase === "working") {
+      s.phase = "working";
+      s.workStartMs = now - 42000;
+      s.doneAtMs = 0;
+      s.seen = false;
+      s.stepCount = 4;
+      s.toolName = "edit_file";
+      s.toolDetail = "ui/styles.css";
+      s.detailKind = "";
+      s.history = [
+        { toolName: "edit_file", detail: "ui/styles.css" },
+        { toolName: "read_file", detail: "Program.cs" },
+        { toolName: "run_command", detail: "build.ps1" }
+      ];
+    } else if (phase === "done") {
+      s.phase = "done";
+      s.workStartMs = now - 86000;
+      s.lastWorkMs = 86000;
+      s.doneAtMs = now;
+      s.seen = false;
+      s.firedMilestones.clear();
+      s.detailKind = "";
+      playChime("done");
+      triggerRippleAndNudge();
+    } else if (phase === "wait5") {
+      s.phase = "done";
+      s.workStartMs = now - 410000;
+      s.lastWorkMs = 104000;
+      s.doneAtMs = now - 305000;
+      s.seen = false;
+      s.firedMilestones = new Set([5]);
+      s.detailKind = "";
+      playChime("milestone");
+      triggerRippleAndNudge();
+    } else if (phase === "error") {
+      s.phase = "error";
+      s.workStartMs = now - 28000;
+      s.doneAtMs = 0;
+      s.seen = false;
+      s.toolName = "run_command";
+      s.errorText = "exit status 1 (npm test)";
+      s.detailKind = "error";
+      triggerRippleAndNudge();
+    }
+    state.selectedSessionId = s.id;
+    renderAll();
+  }
+
+  function pickPrimarySession() {
+    if (state.sessions.size === 0) return null;
+    if (state.selectedSessionId && state.sessions.has(state.selectedSessionId)) {
+      const sel = state.sessions.get(state.selectedSessionId);
+      if (sel) return sel;
+    }
+    let best = null;
+    let bestScore = -1;
+    for (const s of state.sessions.values()) {
+      let score = 0;
+      if (s.phase === "done" && !s.seen) score = 320;
+      else if (s.phase === "working" || s.phase === "thinking") score = 280;
+      else if (s.phase === "error") score = 250;
+      else if (s.phase === "done") score = 100;
+      if (score > bestScore || (score === bestScore && best && s.updatedAt > best.updatedAt)) {
+        best = s;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
+  function getVisualState(session, now) {
+    if (!session || session.phase === "idle") return "idle";
+    if (session.phase === "error") return "error";
+    if (session.phase === "thinking") return "thinking";
+    if (session.phase === "working") return "working";
+    if (session.phase === "done") {
+      const waitMin = session.doneAtMs ? (now - session.doneAtMs) / 60000 : 0;
+      const msList = (state.config.Milestones || [5, 10, 20]).slice().sort((a, b) => a - b);
+      const warmAt = msList[0] || 5;
+      const hotAt = msList[1] || warmAt * 2;
+      if (waitMin >= hotAt) return "wait-hot";
+      if (waitMin >= warmAt) return "wait-warm";
+      return "done";
+    }
+    return "idle";
+  }
+
+  function reportHitRect(expanded) {
+    const isChar = state.activeSkin && state.activeSkin.type === "character";
+    const targetEl = expanded ? elShell : isChar ? elCharStage : elShell;
+    if (!targetEl) return;
+    const r = targetEl.getBoundingClientRect();
+    if (r.width > 10 && r.height > 10) {
+      postHost({
+        type: "hitRect",
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+        expanded: !!expanded
+      });
+    }
+  }
+
+  function syncCollapsedHostSize() {
+    requestAnimationFrame(() => reportHitRect(state.morphPhase === "expanded"));
+  }
+
+  function applySkin(skinId) {
+    const found = state.skins.find((x) => x.id === skinId) || state.skins[0] || null;
+    state.activeSkin = found;
+    if (!found) return;
+
+    const theme = found.theme === "light" ? "light" : "dark";
+    const mode = found.type === "character" ? "character" : "capsule";
+    document.body.setAttribute("data-theme", theme);
+    document.body.setAttribute("data-mode", mode);
+
+    if (mode === "character") {
+      elCharStage.classList.remove("hidden");
+      if (state.morphPhase === "expanded") elCharStage.classList.add("is-faded");
+      else elCharStage.classList.remove("is-faded");
+    } else {
+      elCharStage.classList.add("hidden");
+      elCharStage.classList.remove("is-faded");
+    }
+
+    syncCollapsedHostSize();
+    state.lastCharAssetKey = "";
+    stopSpriteAnimation();
+    renderSkinPills();
+    renderAll();
+  }
+
+  function stopSpriteAnimation() {
+    if (state.spriteAnimTimer) {
+      clearInterval(state.spriteAnimTimer);
+      state.spriteAnimTimer = null;
+    }
+  }
+
+  function updateCharacterVisual(visualState) {
+    const skin = state.activeSkin;
+    if (!skin || skin.type !== "character") {
+      stopSpriteAnimation();
+      return;
+    }
+
+    const map = skin.states || {};
+    let entry = map[visualState];
+    if (!entry) {
+      if (visualState === "wait-warm" || visualState === "wait-hot") entry = map.waiting || map.done || map.idle;
+      else if (visualState === "thinking") entry = map.thinking || map.working || map.idle;
+      else entry = map.idle;
+    }
+    if (!entry) return;
+
+    const key = typeof entry === "string"
+      ? skin.baseUrl + entry
+      : skin.baseUrl + entry.sheet + "|" + (entry.fps || 4) + "|" + JSON.stringify(entry.pattern || []);
+    if (key === state.lastCharAssetKey) return;
+    state.lastCharAssetKey = key;
+
+    stopSpriteAnimation();
+    elCharVisual.innerHTML = "";
+
+    // Animated sprite-strip object: { sheet: "working_strip.png", frames: 4, fps: 5, pattern: [0,1,2,3] }
+    if (typeof entry === "object" && entry.sheet) {
+      const frames = Math.max(1, Number(entry.frames || 4));
+      const fps = Math.max(0.5, Number(entry.fps || 4));
+      const pattern = Array.isArray(entry.pattern) && entry.pattern.length > 0
+        ? entry.pattern
+        : Array.from({ length: frames }, (_, i) => i);
+
+      const viewport = document.createElement("div");
+      viewport.className = "sprite-viewport";
+      const strip = document.createElement("img");
+      strip.className = "sprite-strip";
+      strip.src = skin.baseUrl + entry.sheet;
+      strip.style.width = `${frames * 148}px`;
+      strip.alt = getSkinDisplayName(skin);
+      viewport.appendChild(strip);
+      elCharVisual.appendChild(viewport);
+
+      let stepIdx = 0;
+      const paintFrame = () => {
+        const frame = pattern[stepIdx % pattern.length] % frames;
+        strip.style.transform = `translate3d(${-frame * 148}px, 0, 0)`;
+        stepIdx = (stepIdx + 1) % pattern.length;
+      };
+      paintFrame();
+      state.spriteAnimTimer = setInterval(paintFrame, Math.round(1000 / fps));
+      return;
+    }
+
+    // Standard single image / GIF / SVG / transparent WebM video
+    const file = String(entry);
+    const url = skin.baseUrl + file;
+    if (/\.webm$/i.test(file) || /\.mp4$/i.test(file)) {
+      const vid = document.createElement("video");
+      vid.src = url;
+      vid.autoplay = true;
+      vid.loop = true;
+      vid.muted = true;
+      vid.playsInline = true;
+      elCharVisual.appendChild(vid);
+    } else {
+      const img = document.createElement("img");
+      img.src = url;
+      img.alt = getSkinDisplayName(skin);
+      elCharVisual.appendChild(img);
+    }
+  }
+
+  function renderSkinPills() {
+    elSkinPills.innerHTML = "";
+    for (const skin of state.skins) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mini-pill" + (state.activeSkin && state.activeSkin.id === skin.id ? " active" : "");
+      btn.textContent = getSkinDisplayName(skin);
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.config.SkinId = skin.id;
+        applySkin(skin.id);
+        postHost({ type: "updateConfig", skinId: skin.id });
+      });
+      elSkinPills.appendChild(btn);
+    }
+  }
+
+  function renderMilestonePills() {
+    elMilestonePills.innerHTML = "";
+    const activeSet = new Set(state.config.Milestones || [5, 10, 20]);
+    for (const m of MILESTONE_CHOICES) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mini-pill" + (activeSet.has(m) ? " active" : "");
+      btn.textContent = `${m}m`;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (activeSet.has(m)) activeSet.delete(m);
+        else activeSet.add(m);
+        const arr = Array.from(activeSet).sort((a, b) => a - b);
+        state.config.Milestones = arr;
+        renderMilestonePills();
+        postHost({ type: "updateConfig", milestones: arr });
+      });
+      elMilestonePills.appendChild(btn);
+    }
+  }
+
+  function renderWindowsBox() {
+    if (!Array.isArray(state.agyWindows) || state.agyWindows.length <= 1) {
+      elWindowsBox.classList.add("hidden");
+      return;
+    }
+
+    const now = Date.now();
+    elWindowsBox.classList.remove("hidden");
+    elWindowsHeader.textContent = t("winSection", { n: state.agyWindows.length });
+    elWindowsList.innerHTML = "";
+
+    for (const w of state.agyWindows) {
+      const linked = findBestSessionForWindow(w);
+      const isWorking = linked && (linked.phase === "thinking" || linked.phase === "working");
+      const isDone = linked && linked.phase === "done" && linked.doneAtMs > 0;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className =
+        "win-item" +
+        (w.active ? " is-active" : w.minimized ? " is-min" : "") +
+        (isWorking ? " has-working" : isDone ? " has-done" : "");
+
+      const dot = document.createElement("span");
+      dot.className = "win-dot";
+
+      const host = document.createElement("span");
+      const isRemote = w.hostType && w.hostType !== "local";
+      host.className = "win-host" + (isRemote ? " remote" : "");
+      host.textContent = isRemote
+        ? `${String(w.hostType).toUpperCase()}: ${w.hostName || "remote"}`
+        : t("winLocal");
+
+      const title = document.createElement("span");
+      title.className = "win-title";
+      title.textContent = w.title || w.rawTitle || "Antigravity";
+
+      const st = document.createElement("span");
+      st.className = "win-state";
+      if (isWorking) {
+        st.classList.add("pill-work");
+        st.textContent = formatDuration(linked.workStartMs ? now - linked.workStartMs : 0);
+      } else if (isDone) {
+        st.classList.add("pill-done");
+        st.textContent = "+" + formatDuration(now - linked.doneAtMs);
+      } else {
+        st.textContent = w.active ? t("winActive") : w.minimized ? t("winMinimized") : t("winBg");
+      }
+
+      btn.appendChild(dot);
+      btn.appendChild(host);
+      btn.appendChild(title);
+      btn.appendChild(st);
+
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (linked) {
+          state.selectedSessionId = linked.id;
+          renderAll();
+        }
+        postHost({ type: "focusAgy", hwnd: w.hwnd });
+      });
+
+      elWindowsList.appendChild(btn);
+    }
+  }
+
+  function renderMultiBadge() {
+    if (state.agyWindows.length > 1) {
+      elMultiBadge.textContent = `${state.agyWindows.length}UI`;
+      elMultiBadge.classList.remove("hidden");
+    } else {
+      elMultiBadge.classList.add("hidden");
+    }
+  }
+
+  function formatHistoryItem(item) {
+    const lbl = getToolLabel(item.toolName);
+    return item.detail ? `${lbl} · ${item.detail}` : lbl;
+  }
+
+  function resolveLiveDetail(s) {
+    if (s.detailKind === "error") return t("errorPrefix", { err: s.errorText });
+    if (s.detailKind === "ready") return t("sessionReady");
+    // Priority: AGY's real stage response > current step > update_focus > tool detail > prompt
+    if (s.responsePreview) return s.responsePreview;
+    if (s.focusText) return s.focusText;
+    if (s.currentStep) return s.currentStep;
+    if (s.toolDetail) return s.toolDetail;
+    return s.prompt || t("thinkingDetail");
+  }
+
+  function renderAll() {
+    const now = Date.now();
+    const s = pickPrimarySession();
+    const visualState = getVisualState(s, now);
+    document.body.setAttribute("data-state", visualState);
+
+    if (s && s.phase === "done" && s.doneAtMs > 0 && !s.seen) {
+      const waitMin = Math.floor((now - s.doneAtMs) / 60000);
+      const milestones = state.config.Milestones || [5, 10, 20];
+      for (const m of milestones) {
+        if (waitMin >= m && !s.firedMilestones.has(m)) {
+          s.firedMilestones.add(m);
+          playChime("milestone");
+          triggerRippleAndNudge();
+        }
+      }
+    }
+
+    elBtnMute.textContent = state.config.Muted ? "🔇" : "🔊";
+    elBtnMute.classList.toggle("active", !state.config.Muted);
+    const isAlways = state.config.VisibilityMode === "always";
+    elBtnMode.textContent = isAlways ? t("modeAlwaysShort") : t("modeAutoShort");
+    elBtnMode.classList.toggle("active", isAlways);
+    elBtnModeAutoOpt.classList.toggle("active", !isAlways);
+    elBtnModeAlwaysOpt.classList.toggle("active", isAlways);
+
+    const hostPrefix = s && s.host && s.host !== "local" ? `[${s.host}] ` : "";
+
+    if (!s || s.phase === "idle") {
+      elCapsuleLabel.textContent = t("idleLabel");
+      elCapsuleTimer.textContent = "00:00";
+      elCapsuleSub.textContent = t("idleSub");
+      elWaveBars.classList.add("hidden");
+      elQuickReturn.classList.remove("hidden");
+
+      elCharLabel.textContent = t("idleShort");
+      elCharTimer.textContent = "00:00";
+      elCharSpeech.classList.add("hidden");
+
+      elCardStatePill.textContent = t("idleShort");
+      elTileWork.classList.remove("active");
+      elTileWait.classList.remove("active");
+      elWorkTimerVal.textContent = "00:00";
+      elWorkTimerSub.textContent = t("tileWorkIdle");
+      elWaitTimerVal.textContent = "--:--";
+      elWaitTimerVal.classList.add("muted");
+      elWaitTimerSub.textContent = t("tileWaitIdle");
+      elActivityBadge.textContent = "IDLE";
+      elActivityText.textContent = t("idleActivity");
+      elStepBarWrap.classList.add("hidden");
+      elHistoryRow.classList.add("hidden");
+    } else if (s.phase === "thinking" || s.phase === "working" || s.phase === "error") {
+      const elapsed = s.workStartMs ? now - s.workStartMs : 0;
+      const badge =
+        s.phase === "error"
+          ? "ERR"
+          : s.stepsTotal > 0
+          ? `${s.stepsDone}/${s.stepsTotal}`
+          : s.responsePreview
+          ? "SYNC"
+          : TOOL_BADGES[s.toolName] || "WORK";
+
+      const label =
+        s.phase === "error"
+          ? t("errorLabel")
+          : s.currentStep
+          ? `${s.stepsDone}/${s.stepsTotal} ${s.currentStep}`
+          : s.toolName
+          ? getToolLabel(s.toolName)
+          : t("thinkingLabel");
+
+      const detail = resolveLiveDetail(s);
+
+      elCapsuleLabel.textContent = hostPrefix + label;
+      elCapsuleTimer.textContent = formatDuration(elapsed);
+      elCapsuleSub.textContent = detail || t("workingSub");
+      elWaveBars.classList.remove("hidden");
+      elQuickReturn.classList.add("hidden");
+
+      elCharLabel.textContent = hostPrefix + label;
+      elCharTimer.textContent = formatDuration(elapsed);
+      elCharSpeech.classList.add("hidden");
+
+      elCardStatePill.textContent = hostPrefix + (s.phase === "error" ? t("errorPill") : t("workingPill"));
+      elTileWork.classList.add("active");
+      elTileWait.classList.remove("active");
+      elWorkTimerVal.textContent = formatDuration(elapsed);
+      elWorkTimerSub.textContent = t("tileWorkSteps", { n: s.stepCount });
+      elWaitTimerVal.textContent = "--:--";
+      elWaitTimerVal.classList.add("muted");
+      elWaitTimerSub.textContent = t("tileWaitWorking");
+      elActivityBadge.textContent = badge;
+      elActivityText.textContent = detail;
+
+      if (s.stepsTotal > 0) {
+        const pct = Math.min(100, Math.round((s.stepsDone / s.stepsTotal) * 100));
+        elStepBarFill.style.width = pct + "%";
+        elStepBarWrap.classList.remove("hidden");
+      } else {
+        elStepBarWrap.classList.add("hidden");
+      }
+
+      if (s.history.length > 0) {
+        const recent = s.history.slice(0, 2).map(formatHistoryItem).join("  ·  ");
+        elHistoryRow.textContent = t("historyRecent", { items: recent });
+        elHistoryRow.classList.remove("hidden");
+      } else {
+        elHistoryRow.classList.add("hidden");
+      }
+    } else if (s.phase === "done") {
+      const waitMs = s.doneAtMs ? now - s.doneAtMs : 0;
+      const waitMin = Math.floor(waitMs / 60000);
+      const doneTitle = waitMin >= 5 ? t("doneTitleMin", { m: waitMin }) : t("doneTitle");
+
+      elCapsuleLabel.textContent = hostPrefix + doneTitle;
+      elCapsuleTimer.textContent = "+" + formatDuration(waitMs);
+      elCapsuleSub.textContent = s.responsePreview || t("doneWorkCost", { t: formatDuration(s.lastWorkMs) });
+      elWaveBars.classList.add("hidden");
+      elQuickReturn.classList.remove("hidden");
+
+      elCharLabel.textContent = hostPrefix + t("doneShort");
+      elCharTimer.textContent = "+" + formatDuration(waitMs);
+      elCharSpeech.textContent = waitMin >= 5 ? t("charSpeechWait", { m: waitMin }) : t("charSpeechDone");
+      elCharSpeech.classList.remove("hidden");
+
+      elCardStatePill.textContent = hostPrefix + (waitMin >= 5 ? t("doneWaitPill", { m: waitMin }) : t("donePill"));
+      elTileWork.classList.remove("active");
+      elTileWait.classList.add("active");
+      elWorkTimerVal.textContent = formatDuration(s.lastWorkMs);
+      elWorkTimerSub.textContent = t("tileWorkDoneSteps", { n: s.stepCount });
+      elWaitTimerVal.textContent = "+" + formatDuration(waitMs);
+      elWaitTimerVal.classList.remove("muted");
+      const nextMs = (state.config.Milestones || []).find((m) => m > waitMin);
+      elWaitTimerSub.textContent = nextMs ? t("tileWaitNext", { m: nextMs }) : t("tileWaitClear");
+      elActivityBadge.textContent = "DONE";
+      elActivityText.textContent = s.responsePreview || s.prompt || t("doneDetailFallback");
+      elStepBarWrap.classList.add("hidden");
+
+      if (s.history.length > 0) {
+        elHistoryRow.textContent = t("historyLast", { item: formatHistoryItem(s.history[0]) });
+        elHistoryRow.classList.remove("hidden");
+      } else {
+        elHistoryRow.classList.add("hidden");
+      }
+    }
+
+    updateCharacterVisual(visualState);
+    renderWindowsBox();
+    renderMultiBadge();
+
+    // Keep hitRect synced when card height changes while expanded
+    if (state.morphPhase === "expanded") {
+      reportHitRect(true);
+    }
+
+    let needsWatch = false;
+    for (const sess of state.sessions.values()) {
+      if (sess.phase === "thinking" || sess.phase === "working" || sess.phase === "error") {
+        needsWatch = true;
+        break;
+      }
+      if (sess.phase === "done" && !sess.seen) {
+        needsWatch = true;
+        break;
+      }
+    }
+    if (needsWatch !== state.lastActivityReported) {
+      state.lastActivityReported = needsWatch;
+      postHost({ type: "activityState", active: needsWatch });
+    }
+  }
+
+  // ================= ZERO-RESIZE INSTANT GPU EXPAND / COLLAPSE =================
+  let hoverOpenTimer = null;
+  let collapseFinishTimer = null;
+  let isPointerDragging = false;
+
+  function requestExpand() {
+    clearTimeout(collapseFinishTimer);
+    if (isPointerDragging) return;
+    if (state.morphPhase === "expanded") return;
+
+    state.morphPhase = "expanded";
+    elShell.classList.remove("is-closing", "capsule-in");
+    elShell.classList.add("is-expanded");
+    if (state.activeSkin && state.activeSkin.type === "character") {
+      elCharStage.classList.add("is-faded");
+    }
+    requestAnimationFrame(() => reportHitRect(true));
+  }
+
+  function beginSmoothCollapse() {
+    clearTimeout(hoverOpenTimer);
+    if (isPointerDragging) return;
+    if (state.morphPhase === "collapsed" || state.morphPhase === "collapsing") return;
+
+    state.morphPhase = "collapsing";
+    elShell.classList.remove("is-expanded");
+    elShell.classList.add("is-closing");
+
+    clearTimeout(collapseFinishTimer);
+    collapseFinishTimer = setTimeout(() => {
+      if (state.morphPhase !== "collapsing") return;
+      state.morphPhase = "collapsed";
+      elShell.classList.remove("is-closing");
+      elShell.classList.add("capsule-in");
+      if (state.settingsOpen) setSettingsOpen(false);
+      if (state.activeSkin && state.activeSkin.type === "character") {
+        elCharStage.classList.remove("is-faded");
+      }
+      requestAnimationFrame(() => reportHitRect(false));
+    }, 140);
+  }
+
+  function cancelSmoothCollapse() {
+    if (state.morphPhase !== "collapsing") return;
+    clearTimeout(collapseFinishTimer);
+    state.morphPhase = "expanded";
+    elShell.classList.remove("is-closing");
+    elShell.classList.add("is-expanded");
+    if (state.activeSkin && state.activeSkin.type === "character") {
+      elCharStage.classList.add("is-faded");
+    }
+    requestAnimationFrame(() => reportHitRect(true));
+  }
+
+  function immediateCollapse() {
+    clearTimeout(hoverOpenTimer);
+    clearTimeout(collapseFinishTimer);
+    state.morphPhase = "collapsed";
+    elShell.classList.remove("is-expanded", "is-closing", "capsule-in");
+    if (state.activeSkin && state.activeSkin.type === "character") {
+      elCharStage.classList.remove("is-faded");
+    }
+    requestAnimationFrame(() => reportHitRect(false));
+  }
+
+  function scheduleOpen() {
+    clearTimeout(collapseFinishTimer);
+    if (isPointerDragging) return;
+    if (state.morphPhase === "collapsing") {
+      cancelSmoothCollapse();
+      return;
+    }
+    if (state.morphPhase !== "collapsed") return;
+    clearTimeout(hoverOpenTimer);
+    hoverOpenTimer = setTimeout(() => {
+      if (!isPointerDragging) requestExpand();
+    }, 180);
+  }
+
+  elCapsule.addEventListener("mouseenter", scheduleOpen);
+  elCapsule.addEventListener("mouseleave", () => clearTimeout(hoverOpenTimer));
+
+  // In character mode: ONLY hovering the foot mini-pill expands the detail card!
+  // Hovering the character herself plays a lively interactive pet animation & allows easy dragging.
+  elCharPill.addEventListener("mouseenter", scheduleOpen);
+  elCharPill.addEventListener("mouseleave", () => clearTimeout(hoverOpenTimer));
+
+  elCharVisual.addEventListener("mouseenter", () => {
+    clearTimeout(hoverOpenTimer);
+    elCharStage.classList.add("is-petted");
+  });
+  elCharVisual.addEventListener("mouseleave", () => {
+    elCharStage.classList.remove("is-petted");
+  });
+
+  elShell.addEventListener("mouseenter", () => {
+    if (state.morphPhase === "collapsing") cancelSmoothCollapse();
+  });
+
+  // ================= DRAG vs CLICK =================
+  function attachDragAndClick(el, onClickAction) {
+    let downX = 0;
+    let downY = 0;
+    let moved = false;
+
+    el.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest("button")) return;
+
+      clearTimeout(hoverOpenTimer);
+      downX = e.screenX;
+      downY = e.screenY;
+      moved = false;
+      isPointerDragging = true;
+      postHost({ type: "dragStart" });
+
+      const onMove = (me) => {
+        if (Math.abs(me.screenX - downX) > 4 || Math.abs(me.screenY - downY) > 4) {
+          moved = true;
+        }
+      };
+
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        isPointerDragging = false;
+        postHost({ type: "dragEnd" });
+        if (!moved && onClickAction) {
+          onClickAction();
+        }
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+  }
+
+  function focusPrimaryWindow() {
+    const s = pickPrimarySession();
+    const w = s ? findMatchingWindowForHost(s.host) : null;
+    postHost({ type: "focusAgy", hwnd: w ? w.hwnd : 0 });
+  }
+
+  attachDragAndClick(elCapsule, focusPrimaryWindow);
+  attachDragAndClick(elCharStage, focusPrimaryWindow);
+  document.querySelectorAll(".card-header").forEach((hdr) => attachDragAndClick(hdr, null));
+
+  // ================= BUTTON HANDLERS =================
+  elQuickReturn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    focusPrimaryWindow();
+  });
+
+  elBtnFocusAgy.addEventListener("click", (e) => {
+    e.stopPropagation();
+    focusPrimaryWindow();
+  });
+
+  elBtnSkinsDir.addEventListener("click", (e) => {
+    e.stopPropagation();
+    postHost({ type: "openSkinsFolder" });
+  });
+
+  elBtnSettings.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setSettingsOpen(true);
+  });
+
+  elBtnBackMain.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setSettingsOpen(false);
+  });
+
+  elBtnModeAutoOpt.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.config.VisibilityMode = "auto";
+    postHost({ type: "updateConfig", visibilityMode: "auto" });
+    renderAll();
+  });
+
+  elBtnModeAlwaysOpt.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.config.VisibilityMode = "always";
+    postHost({ type: "updateConfig", visibilityMode: "always" });
+    renderAll();
+  });
+
+  elBtnMute.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.config.Muted = !state.config.Muted;
+    postHost({ type: "updateConfig", muted: state.config.Muted });
+    renderAll();
+  });
+
+  elBtnMode.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.config.VisibilityMode = state.config.VisibilityMode === "always" ? "auto" : "always";
+    postHost({ type: "updateConfig", visibilityMode: state.config.VisibilityMode });
+    renderAll();
+  });
+
+  elBtnHide.addEventListener("click", (e) => {
+    e.stopPropagation();
+    immediateCollapse();
+    postHost({ type: "hideNow" });
+  });
+
+  elBtnHideSettings.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setSettingsOpen(false);
+    immediateCollapse();
+    postHost({ type: "hideNow" });
+  });
+
+  // ================= HOST MESSAGE RECEIVER =================
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.addEventListener("message", (event) => {
+      const msg = event.data;
+      if (!msg || !msg.type) return;
+
+      if (msg.type === "init") {
+        if (msg.config) state.config = msg.config;
+        if (Array.isArray(msg.skins)) state.skins = msg.skins;
+        if (Array.isArray(msg.locales)) state.locales = msg.locales;
+        if (Array.isArray(msg.agyWindows)) state.agyWindows = msg.agyWindows;
+        if (typeof msg.anchorRight === "boolean") {
+          document.body.classList.toggle("anchor-right", msg.anchorRight);
+          document.body.classList.toggle("anchor-left", !msg.anchorRight);
+        }
+        if (typeof msg.anchorBottom === "boolean") {
+          document.body.classList.toggle("anchor-bottom", msg.anchorBottom);
+          document.body.classList.toggle("anchor-top", !msg.anchorBottom);
+        }
+        state.agyForeground = !!msg.agyForeground;
+        applyStaticLocale();
+        renderMilestonePills();
+        applySkin(state.config.SkinId);
+      } else if (msg.type === "agyWindows") {
+        state.agyWindows = Array.isArray(msg.windows) ? msg.windows : [];
+        for (const w of state.agyWindows) {
+          if (w.active) {
+            const linked = findBestSessionForWindow(w);
+            if (linked && linked.phase === "done") linked.seen = true;
+          }
+        }
+        renderWindowsBox();
+        renderAll();
+      } else if (msg.type === "hookEvent") {
+        handleHookEvent(msg.event);
+      } else if (msg.type === "agyFocus") {
+        state.agyForeground = !!msg.foreground;
+        if (state.agyForeground) {
+          for (const s of state.sessions.values()) {
+            const w = findMatchingWindowForHost(s.host);
+            if (s.phase === "done" && (!w || w.active)) {
+              s.seen = true;
+            }
+          }
+          beginSmoothCollapse();
+        }
+        renderAll();
+      } else if (msg.type === "anchor") {
+        document.body.classList.toggle("anchor-right", !!msg.anchorRight);
+        document.body.classList.toggle("anchor-left", !msg.anchorRight);
+        document.body.classList.toggle("anchor-bottom", !!msg.anchorBottom);
+        document.body.classList.toggle("anchor-top", !msg.anchorBottom);
+        requestAnimationFrame(() => reportHitRect(state.morphPhase === "expanded"));
+      } else if (msg.type === "demo") {
+        runDemo(msg.phase);
+      } else if (msg.type === "beginCollapse") {
+        beginSmoothCollapse();
+      } else if (msg.type === "cancelCollapse") {
+        cancelSmoothCollapse();
+      } else if (msg.type === "forceCollapse") {
+        immediateCollapse();
+      }
+    });
+  }
+
+  setInterval(renderAll, 1000);
+})();

@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Peri</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-theme="dark" data-state="idle" data-mode="capsule" class="anchor-right anchor-bottom">
+  <div id="stage" class="stage">
+    <!-- ================= CHARACTER / SPRITE SKIN MODE ================= -->
+    <div id="characterStage" class="character-stage hidden" title="单击切回 Antigravity · 拖动移动位置">
+      <div class="char-aura"></div>
+      <div class="char-particles" aria-hidden="true">
+        <span class="spark s1">✦</span>
+        <span class="spark s2">✧</span>
+        <span class="spark s3">✦</span>
+        <span class="spark s4">·</span>
+      </div>
+      <div class="char-speech hidden" id="charSpeech">做完啦！</div>
+      <div id="charVisual" class="char-visual"></div>
+      <div id="charPill" class="char-pill" title="悬停展开详情卡片 · 拖动移动">
+        <span class="status-dot"></span>
+        <span id="charLabel" class="char-label">待命</span>
+        <span id="charTimer" class="char-timer">00:00</span>
+        <span class="char-pill-caret">▴</span>
+      </div>
+    </div>
+
+    <!-- ================= GLASS SHELL ================= -->
+    <div id="periShell" class="peri-shell">
+      <div class="shell-glow"></div>
+      <div class="capsule-ripple" id="capsuleRipple"></div>
+
+      <!-- Collapsed Capsule Layer -->
+      <div id="capsule" class="capsule-layer" title="单击切回 Antigravity · 拖动移动位置">
+        <div class="orb-wrap">
+          <svg class="orb-svg" viewBox="0 0 40 40" aria-hidden="true">
+            <defs>
+              <linearGradient id="orbRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="var(--accent-1)" />
+                <stop offset="100%" stop-color="var(--accent-2)" />
+              </linearGradient>
+              <radialGradient id="orbCoreGrad" cx="35%" cy="30%" r="70%">
+                <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92" />
+                <stop offset="42%" stop-color="var(--accent-1)" />
+                <stop offset="100%" stop-color="var(--accent-2)" />
+              </radialGradient>
+            </defs>
+            <g class="orb-ring-group">
+              <ellipse cx="20" cy="20" rx="16" ry="6.4" fill="none" stroke="url(#orbRingGrad)" stroke-width="1.9" stroke-opacity="0.86" />
+              <circle class="orb-satellite" cx="36" cy="20" r="2.7" fill="var(--accent-1)" />
+            </g>
+            <path class="orb-core" d="M20 9.5 C21 15.8 24.2 19 30.5 20 C24.2 21 21 24.2 20 30.5 C19 24.2 15.8 21 9.5 20 C15.8 19 19 15.8 20 9.5 Z" fill="url(#orbCoreGrad)" />
+          </svg>
+        </div>
+
+        <div class="capsule-body">
+          <div class="capsule-top">
+            <span class="status-dot"></span>
+            <span id="capsuleLabel" class="capsule-label">Peri 待命中</span>
+            <span id="multiBadge" class="multi-badge hidden">2UI</span>
+          </div>
+          <div class="capsule-bottom">
+            <span id="capsuleTimer" class="capsule-timer">00:00</span>
+            <span id="capsuleSub" class="capsule-sub">AGY 后台值守</span>
+          </div>
+        </div>
+
+        <div class="capsule-right">
+          <div id="waveBars" class="wave-bars hidden" aria-hidden="true">
+            <span></span><span></span><span></span>
+          </div>
+          <button id="quickReturnBtn" class="quick-return" type="button" title="切回 Antigravity">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5.5 3.5h7v7" />
+              <path d="M12.5 3.5l-9 9" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Expanded Card Layer -->
+      <div id="card" class="card-layer">
+        <!-- ===== MAIN VIEW (HIGH-FREQUENCY SIGNAL ONLY) ===== -->
+        <div id="mainView" class="card-view">
+          <div class="card-header">
+            <div class="card-brand">
+              <span class="brand-dot"></span>
+              <span class="brand-title">PERI</span>
+              <span id="cardStatePill" class="state-pill">待命</span>
+            </div>
+            <div class="card-tools">
+              <button id="btnMute" class="icon-btn" type="button" title="提示音开关">🔊</button>
+              <button id="btnMode" class="icon-btn" type="button" title="切换自动隐身 / 始终显示">AUTO</button>
+              <button id="btnSettings" class="icon-btn" type="button" title="皮肤、提醒与语言设置">⚙</button>
+              <button id="btnHide" class="icon-btn" type="button" title="暂时隐藏">✕</button>
+            </div>
+          </div>
+
+          <!-- Two-phase timer strip -->
+          <div class="timers-grid">
+            <div class="timer-tile" id="tileWork">
+              <div id="tileWorkLabel" class="tile-label">第一段 · 工作耗时</div>
+              <div id="workTimerVal" class="tile-value">00:00</div>
+              <div id="workTimerSub" class="tile-hint">等待任务启动</div>
+            </div>
+            <div class="timer-tile" id="tileWait">
+              <div id="tileWaitLabel" class="tile-label">第二段 · 完工已等待</div>
+              <div id="waitTimerVal" class="tile-value muted">--:--</div>
+              <div id="waitTimerSub" class="tile-hint">完工后自动开始</div>
+            </div>
+          </div>
+
+          <!-- Current stage / AGY response summary -->
+          <div class="activity-box">
+            <div class="activity-row">
+              <span id="activityBadge" class="activity-badge">IDLE</span>
+              <span id="activityText" class="activity-text">AGY 切到后台或最小化时自动浮出值守</span>
+            </div>
+            <div id="stepBarWrap" class="step-bar-wrap hidden">
+              <div id="stepBarFill" class="step-bar-fill" style="width: 0%"></div>
+            </div>
+            <div id="historyRow" class="history-row hidden"></div>
+          </div>
+
+          <!-- Multi-UI Antigravity windows switcher -->
+          <div id="windowsBox" class="windows-box hidden">
+            <div id="windowsHeader" class="windows-header">AGY 窗口 (2)</div>
+            <div id="windowsList" class="windows-list"></div>
+          </div>
+
+          <!-- Clean single primary CTA -->
+          <div class="card-footer">
+            <button id="btnFocusAgy" class="primary-btn" type="button">
+              <span id="btnFocusAgyText">切回 Antigravity</span>
+              <span class="arrow">↗</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- ===== SETTINGS SUB-VIEW (LOW-FREQUENCY PREFERENCES) ===== -->
+        <div id="settingsView" class="card-view hidden">
+          <div class="card-header">
+            <div class="card-brand">
+              <button id="btnBackMain" class="back-btn" type="button">
+                <span>←</span>
+                <span id="settingsBackText">返回</span>
+              </button>
+              <span id="settingsTitleText" class="settings-title">偏好设置</span>
+            </div>
+            <div class="card-tools">
+              <button id="btnHideSettings" class="icon-btn" type="button" title="暂时隐藏">✕</button>
+            </div>
+          </div>
+
+          <div class="settings-body">
+            <div class="setting-section">
+              <div id="ctrlSkinTag" class="setting-label">皮肤</div>
+              <div id="skinPills" class="pill-row wrap"></div>
+            </div>
+
+            <div class="setting-section">
+              <div id="ctrlRemindTag" class="setting-label">提醒节点</div>
+              <div id="milestonePills" class="pill-row wrap"></div>
+            </div>
+
+            <div class="setting-section">
+              <div id="ctrlLangTag" class="setting-label">语言</div>
+              <div id="langPills" class="pill-row wrap"></div>
+            </div>
+
+            <div class="setting-section">
+              <div id="ctrlModeTag" class="setting-label">显隐模式</div>
+              <div class="pill-row wrap">
+                <button id="btnModeAutoOpt" class="mini-pill" type="button">AGY 后台自动浮出</button>
+                <button id="btnModeAlwaysOpt" class="mini-pill" type="button">始终悬浮桌面</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card-footer">
+            <button id="btnSkinsDir" class="ghost-btn full-w" type="button" title="打开 skins 目录添加自定义二次元角色">＋ 自定义角色 (skins/)</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

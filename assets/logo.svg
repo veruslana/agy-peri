@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <radialGradient id="periAura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.34"/>
+      <stop offset="62%" stop-color="#818CF8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="periArc" x1="10%" y1="15%" x2="90%" y2="85%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#A78BFA"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="periStar" x1="20%" y1="15%" x2="80%" y2="85%">
+      <stop offset="0%" stop-color="#F0F9FF"/>
+      <stop offset="48%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <radialGradient id="periPoint" cx="35%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#ECFDF5"/>
+      <stop offset="55%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </radialGradient>
+  </defs>
+  <!-- Ambient glow -->
+  <circle cx="64" cy="64" r="54" fill="url(#periAura)"/>
+  <!-- Obsidian medallion -->
+  <circle cx="64" cy="64" r="46" fill="#0B1120" fill-opacity="0.94" stroke="url(#periArc)" stroke-width="2.4" stroke-opacity="0.48"/>
+  <!-- Tilted periapsis orbit ring -->
+  <g transform="rotate(-26 64 64)">
+    <ellipse cx="64" cy="64" rx="38" ry="15" fill="none" stroke="url(#periArc)" stroke-width="3.6" stroke-linecap="round"/>
+  </g>
+  <!-- Four-pointed Gemini/Peri luminous star core -->
+  <path d="M64 38 C66.2 53.5 74.5 61.8 90 64 C74.5 66.2 66.2 74.5 64 90 C61.8 74.5 53.5 66.2 38 64 C53.5 61.8 61.8 53.5 64 38 Z" fill="url(#periStar)"/>
+  <circle cx="64" cy="64" r="4.5" fill="#FFFFFF" fill-opacity="0.88"/>
+  <!-- Periapsis companion point (the closest glowing sprite) -->
+  <circle cx="95" cy="48" r="6.8" fill="url(#periPoint)" stroke="#0B1120" stroke-width="2.2"/>
+</svg>

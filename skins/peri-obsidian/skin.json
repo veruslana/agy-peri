@@ -1,0 +1,13 @@
+{
+  "id": "peri-obsidian",
+  "name": "深空胶囊",
+  "names": {
+    "zh-CN": "深空胶囊",
+    "en": "Obsidian"
+  },
+  "author": "Peri",
+  "version": "0.1.0",
+  "type": "capsule",
+  "theme": "dark",
+  "description": "Default deep obsidian frosted-glass floating capsule with a luminous periapsis star core."
+}

@@ -1,0 +1,18 @@
+{
+  "name": "agy-peri",
+  "displayName": "Peri",
+  "version": "0.1.0",
+  "author": {
+    "name": "veruslana",
+    "url": "https://github.com/veruslana"
+  },
+  "homepage": "https://github.com/veruslana/agy-peri",
+  "repository": "https://github.com/veruslana/agy-peri",
+  "description": "Always-on-top transparent floating companion & animated desktop pet for Antigravity. Auto-surfaces in the background, tracks live stage progress with a two-phase timer, switches multi-UI windows, and supports customizable skins.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Launch or check the status of the Peri floating overlay",
+    "Customize Peri reminder intervals or switch skins",
+    "Create a custom anime character skin pack for Peri"
+  ]
+}

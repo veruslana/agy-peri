@@ -1,0 +1,1778 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.IO.Pipes;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.Wpf;
+using Forms = System.Windows.Forms;
+
+namespace AgyPeri
+{
+    public class PeriConfig
+    {
+        public double Left { get; set; }
+        public double Top { get; set; }
+        public bool HasPosition { get; set; }
+        public string VisibilityMode { get; set; } // "auto" or "always"
+        public string SkinId { get; set; }
+        public string Language { get; set; } // "zh-CN", "en", or any locales/<id>.json
+        public bool Muted { get; set; }
+        public int[] Milestones { get; set; }
+
+        public PeriConfig()
+        {
+            VisibilityMode = "auto";
+            SkinId = "peri-obsidian";
+            Language = "";
+            Muted = false;
+            Milestones = new int[] { 5, 10, 20 };
+        }
+    }
+
+    public class PeriWindow : Window
+    {
+        private const string MutexName = "Local\\AgyPeriDaemonMutex";
+        private const string PipeName = "AgyPeriEvents";
+
+        private readonly string _pluginRoot;
+        private readonly string _dataDir;
+        private readonly string _configPath;
+        private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
+
+        private WebView2CompositionControl _webView;
+        private bool _webReady;
+        private readonly Queue<string> _queuedEvents = new Queue<string>();
+
+        private Forms.NotifyIcon _trayIcon;
+        private Forms.ToolStripMenuItem _toggleItem;
+        private Forms.ToolStripMenuItem _focusItem;
+        private Forms.ToolStripMenuItem _modeAutoItem;
+        private Forms.ToolStripMenuItem _modeAlwaysItem;
+        private Forms.ToolStripMenuItem _skinsMenu;
+        private Forms.ToolStripMenuItem _openSkinsItem;
+        private Forms.ToolStripMenuItem _langMenu;
+        private Forms.ToolStripMenuItem _demoMenu;
+        private Forms.ToolStripMenuItem _demoWorkItem;
+        private Forms.ToolStripMenuItem _demoDoneItem;
+        private Forms.ToolStripMenuItem _demoWait5Item;
+        private Forms.ToolStripMenuItem _demoErrItem;
+        private Forms.ToolStripMenuItem _quitItem;
+        private List<Dictionary<string, object>> _locales = new List<Dictionary<string, object>>();
+
+        private DispatcherTimer _focusPollTimer;
+        private DispatcherTimer _hoverGuardTimer;
+        private int _outsideTicks;
+        private bool _isDragging;
+        private IntPtr _selfHwnd = IntPtr.Zero;
+        private POINT _dragStartScreen;
+        private POINT _dragStartWinPhys;
+        private int _lastDragMouseX;
+        private int _lastDragMouseY;
+        private double _cachedDpiX = 1.0;
+        private double _cachedDpiY = 1.0;
+        private int _dragMinPhysX, _dragMaxPhysX, _dragMinPhysY, _dragMaxPhysY;
+
+        private PeriConfig _config;
+        private bool _isExpanded;
+        private bool _forceHidden;
+        private bool _isOverlayShown;
+        private bool _hasActivity;
+        private bool _agyIsForeground;
+        private bool _previewForced;
+        private IntPtr _lastAgyHwnd = IntPtr.Zero;
+        private IntPtr _lastCheckedFgHwnd = IntPtr.Zero;
+        private bool _lastCheckedFgIsAgy;
+        private int _pollTickCount;
+        private int _enumInFlight;
+        private List<Dictionary<string, object>> _agyWindows = new List<Dictionary<string, object>>();
+        private string _lastWindowsSignature = "";
+        private TcpListener _loopbackListener;
+
+        private const double CanvasW = 364;
+        private const double CanvasH = 490;
+        private Rect _hitRect = new Rect(CanvasW - 20 - 226, CanvasH - 20 - 52, 226, 52);
+        private bool _anchorRight = true;
+        private bool _anchorBottom = true;
+
+        private CancellationTokenSource _pipeCts = new CancellationTokenSource();
+
+        public PeriWindow(string pluginRoot, bool showImmediately)
+        {
+            _pluginRoot = pluginRoot;
+            _dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgyPeri");
+            if (!Directory.Exists(_dataDir)) Directory.CreateDirectory(_dataDir);
+            _configPath = Path.Combine(_dataDir, "config.json");
+            _json.MaxJsonLength = 1024 * 1024 * 4;
+
+            _config = LoadConfig();
+            _locales = DiscoverLocales();
+            EnsureValidLanguage();
+            _agyIsForeground = DetectAntigravityForeground();
+            if (showImmediately)
+            {
+                _previewForced = true;
+            }
+
+            Title = "Peri";
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = System.Windows.Media.Brushes.Transparent;
+            Topmost = true;
+            ShowInTaskbar = false;
+            ResizeMode = ResizeMode.NoResize;
+            Width = CanvasW;
+            Height = CanvasH;
+            Opacity = 0;
+
+            PositionWindowInitial();
+
+            _webView = new WebView2CompositionControl();
+            _webView.DefaultBackgroundColor = System.Drawing.Color.Transparent;
+            _webView.Focusable = false;
+            Content = _webView;
+
+            SourceInitialized += OnSourceInitialized;
+            Loaded += OnLoaded;
+            Closing += OnWindowClosing;
+
+            InitTrayIcon();
+        }
+
+        private Rect GetVirtualBounds()
+        {
+            return new Rect(
+                SystemParameters.VirtualScreenLeft,
+                SystemParameters.VirtualScreenTop,
+                SystemParameters.VirtualScreenWidth,
+                SystemParameters.VirtualScreenHeight);
+        }
+
+        private void PositionWindowInitial()
+        {
+            Rect workArea = SystemParameters.WorkArea;
+            Rect virt = GetVirtualBounds();
+            if (_config.HasPosition)
+            {
+                Left = Clamp(_config.Left, virt.Left - CanvasW + 120, virt.Right - 120);
+                Top = Clamp(_config.Top, virt.Top - CanvasH + 80, virt.Bottom - 80);
+            }
+            else
+            {
+                Left = workArea.Right - CanvasW - 4;
+                Top = workArea.Bottom - CanvasH - 4;
+            }
+            ComputeAnchorFlags();
+        }
+
+        private void ComputeAnchorFlags()
+        {
+            double capCenterX = Left + _hitRect.X + _hitRect.Width / 2.0;
+            double capCenterY = Top + _hitRect.Y + _hitRect.Height / 2.0;
+            Forms.Screen scr = Forms.Screen.FromPoint(new System.Drawing.Point((int)capCenterX, (int)capCenterY));
+            _anchorRight = capCenterX > (scr.WorkingArea.Left + scr.WorkingArea.Width / 2.0);
+            _anchorBottom = capCenterY > (scr.WorkingArea.Top + scr.WorkingArea.Height / 2.0);
+        }
+
+        private void OnSourceInitialized(object sender, EventArgs e)
+        {
+            _selfHwnd = new WindowInteropHelper(this).Handle;
+            int exStyle = GetWindowLong(_selfHwnd, GWL_EXSTYLE);
+            exStyle |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            SetWindowLong(_selfHwnd, GWL_EXSTYLE, exStyle);
+
+            HwndSource src = HwndSource.FromHwnd(_selfHwnd);
+            if (src != null)
+            {
+                src.AddHook(WndProc);
+            }
+        }
+
+        private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_MOUSEACTIVATE)
+            {
+                handled = true;
+                return new IntPtr(MA_NOACTIVATE);
+            }
+            if (msg == WM_NCHITTEST && !_isDragging)
+            {
+                int lp = lParam.ToInt32();
+                int sx = (short)(lp & 0xFFFF);
+                int sy = (short)((lp >> 16) & 0xFFFF);
+
+                double dpiX = 1.0, dpiY = 1.0;
+                PresentationSource ps = PresentationSource.FromVisual(this);
+                if (ps != null && ps.CompositionTarget != null)
+                {
+                    dpiX = ps.CompositionTarget.TransformToDevice.M11;
+                    dpiY = ps.CompositionTarget.TransformToDevice.M22;
+                }
+
+                double lx = (sx / dpiX) - Left;
+                double ly = (sy / dpiY) - Top;
+
+                // Small grace halo around the visible capsule/card; all empty canvas pixels pass straight through!
+                double grace = _isExpanded ? 8.0 : 4.0;
+                if (lx < _hitRect.Left - grace || lx > _hitRect.Right + grace ||
+                    ly < _hitRect.Top - grace || ly > _hitRect.Bottom + grace)
+                {
+                    handled = true;
+                    return new IntPtr(HTTRANSPARENT);
+                }
+            }
+            return IntPtr.Zero;
+        }
+
+        private async void OnLoaded(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                Environment.SetEnvironmentVariable("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "00FFFFFF");
+                string userDataDir = Path.Combine(_dataDir, "WebView2UserData");
+                CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, userDataDir, null);
+                await _webView.EnsureCoreWebView2Async(env);
+
+                _webView.DefaultBackgroundColor = System.Drawing.Color.Transparent;
+
+                CoreWebView2 core = _webView.CoreWebView2;
+                core.Settings.AreDefaultContextMenusEnabled = false;
+                core.Settings.AreDevToolsEnabled = true;
+                core.Settings.IsStatusBarEnabled = false;
+                core.Settings.IsZoomControlEnabled = false;
+                core.Settings.AreBrowserAcceleratorKeysEnabled = false;
+
+                string uiDir = Path.Combine(_pluginRoot, "ui");
+                string skinsDir = Path.Combine(_pluginRoot, "skins");
+                core.SetVirtualHostNameToFolderMapping("ui.peri.local", uiDir, CoreWebView2HostResourceAccessKind.Allow);
+                core.SetVirtualHostNameToFolderMapping("skins.peri.local", skinsDir, CoreWebView2HostResourceAccessKind.Allow);
+
+                _webView.WebMessageReceived += OnWebMessageReceived;
+                core.NavigationCompleted += OnNavigationCompleted;
+
+                core.Navigate("https://ui.peri.local/index.html");
+            }
+            catch (Exception ex)
+            {
+                LogError("WebView2 init error: " + ex.ToString());
+                Forms.MessageBox.Show("Peri failed to initialize WebView2:\n" + ex.Message, "Peri", Forms.MessageBoxButtons.OK, Forms.MessageBoxIcon.Error);
+            }
+
+            StartPipeServer();
+            StartLoopbackHttpServer();
+            StartFocusMonitor();
+            StartHoverGuardTimer();
+        }
+
+        private void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            _webReady = true;
+            PushInitPayload();
+            DrainPendingEventsFile();
+            while (_queuedEvents.Count > 0)
+            {
+                PostToJs(_queuedEvents.Dequeue());
+            }
+
+            UpdateOverlayVisibility(true);
+        }
+
+        private void PushInitPayload()
+        {
+            _locales = DiscoverLocales();
+            EnsureValidLanguage();
+            _agyWindows = EnumerateAgyWindows();
+            RebuildWindowsTraySubmenu();
+            ApplyTrayLocale();
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "init";
+            msg["config"] = _config;
+            msg["skins"] = DiscoverSkins();
+            msg["locales"] = _locales;
+            msg["agyWindows"] = _agyWindows;
+            msg["agyForeground"] = _agyIsForeground;
+            msg["anchorRight"] = _anchorRight;
+            msg["anchorBottom"] = _anchorBottom;
+            PostToJs(_json.Serialize(msg));
+        }
+
+        private List<Dictionary<string, object>> DiscoverLocales()
+        {
+            List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
+            string localesDir = Path.Combine(_pluginRoot, "locales");
+            if (!Directory.Exists(localesDir)) return list;
+
+            string[] files = Directory.GetFiles(localesDir, "*.json");
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            foreach (string file in files)
+            {
+                try
+                {
+                    string text = File.ReadAllText(file, Encoding.UTF8);
+                    Dictionary<string, object> loc = _json.Deserialize<Dictionary<string, object>>(text);
+                    if (loc != null)
+                    {
+                        string id = Path.GetFileNameWithoutExtension(file);
+                        if (!loc.ContainsKey("id") || loc["id"] == null) loc["id"] = id;
+                        list.Add(loc);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogError("Locale parse error (" + file + "): " + ex.Message);
+                }
+            }
+            return list;
+        }
+
+        private void EnsureValidLanguage()
+        {
+            if (string.IsNullOrEmpty(_config.Language))
+            {
+                string uiLang = CultureInfo.CurrentUICulture.Name;
+                _config.Language = uiLang.StartsWith("zh", StringComparison.OrdinalIgnoreCase) ? "zh-CN" : "en";
+            }
+
+            bool exists = false;
+            foreach (Dictionary<string, object> loc in _locales)
+            {
+                if (loc.ContainsKey("id") && string.Equals(loc["id"].ToString(), _config.Language, StringComparison.OrdinalIgnoreCase))
+                {
+                    _config.Language = loc["id"].ToString();
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists && _locales.Count > 0 && _locales[0].ContainsKey("id"))
+            {
+                _config.Language = _locales[0]["id"].ToString();
+            }
+        }
+
+        private string T(string key, string fallback)
+        {
+            Dictionary<string, object> active = null;
+            Dictionary<string, object> enFallback = null;
+            foreach (Dictionary<string, object> loc in _locales)
+            {
+                if (!loc.ContainsKey("id") || loc["id"] == null) continue;
+                string id = loc["id"].ToString();
+                if (string.Equals(id, _config.Language, StringComparison.OrdinalIgnoreCase)) active = loc;
+                if (string.Equals(id, "en", StringComparison.OrdinalIgnoreCase)) enFallback = loc;
+            }
+            string v = LookupString(active, key);
+            if (v != null) return v;
+            v = LookupString(enFallback, key);
+            if (v != null) return v;
+            return fallback;
+        }
+
+        private static string LookupString(Dictionary<string, object> loc, string key)
+        {
+            if (loc == null || !loc.ContainsKey("strings")) return null;
+            Dictionary<string, object> dict = loc["strings"] as Dictionary<string, object>;
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return null;
+            return dict[key].ToString();
+        }
+
+        private string GetSkinLocalizedName(Dictionary<string, object> skin)
+        {
+            if (skin.ContainsKey("names") && skin["names"] is Dictionary<string, object>)
+            {
+                Dictionary<string, object> names = (Dictionary<string, object>)skin["names"];
+                if (!string.IsNullOrEmpty(_config.Language) && names.ContainsKey(_config.Language) && names[_config.Language] != null)
+                {
+                    return names[_config.Language].ToString();
+                }
+                if (names.ContainsKey("en") && names["en"] != null)
+                {
+                    return names["en"].ToString();
+                }
+            }
+            if (skin.ContainsKey("name") && skin["name"] != null) return skin["name"].ToString();
+            return skin.ContainsKey("id") && skin["id"] != null ? skin["id"].ToString() : "Skin";
+        }
+
+        private List<Dictionary<string, object>> DiscoverSkins()
+        {
+            List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
+            string skinsDir = Path.Combine(_pluginRoot, "skins");
+            if (!Directory.Exists(skinsDir)) return list;
+
+            string[] dirs = Directory.GetDirectories(skinsDir);
+            Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+
+            foreach (string dir in dirs)
+            {
+                string manifestPath = Path.Combine(dir, "skin.json");
+                if (!File.Exists(manifestPath)) continue;
+                try
+                {
+                    string text = File.ReadAllText(manifestPath, Encoding.UTF8);
+                    Dictionary<string, object> skin = _json.Deserialize<Dictionary<string, object>>(text);
+                    if (skin != null)
+                    {
+                        string folder = Path.GetFileName(dir);
+                        skin["folder"] = folder;
+                        if (!skin.ContainsKey("id")) skin["id"] = folder;
+                        skin["baseUrl"] = "https://skins.peri.local/" + folder + "/";
+                        list.Add(skin);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogError("Skin parse error (" + manifestPath + "): " + ex.Message);
+                }
+            }
+
+            RebuildSkinsTrayMenu(list);
+            return list;
+        }
+
+        private void RebuildSkinsTrayMenu(List<Dictionary<string, object>> skins)
+        {
+            if (_skinsMenu == null) return;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                _skinsMenu.DropDownItems.Clear();
+                foreach (Dictionary<string, object> s in skins)
+                {
+                    string id = s.ContainsKey("id") && s["id"] != null ? s["id"].ToString() : "";
+                    string name = GetSkinLocalizedName(s);
+                    Forms.ToolStripMenuItem item = new Forms.ToolStripMenuItem(name);
+                    item.Checked = string.Equals(id, _config.SkinId, StringComparison.OrdinalIgnoreCase);
+                    string capturedId = id;
+                    item.Click += delegate
+                    {
+                        _config.SkinId = capturedId;
+                        SaveConfig();
+                        PushInitPayload();
+                    };
+                    _skinsMenu.DropDownItems.Add(item);
+                }
+            }));
+        }
+
+        private void OnWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+        {
+            try
+            {
+                string raw = e.WebMessageAsJson;
+                Dictionary<string, object> msg = _json.Deserialize<Dictionary<string, object>>(raw);
+                if (msg == null || !msg.ContainsKey("type")) return;
+                string type = msg["type"].ToString();
+
+                if (type == "focusAgy")
+                {
+                    long reqHwnd = 0;
+                    if (msg.ContainsKey("hwnd") && msg["hwnd"] != null)
+                    {
+                        long.TryParse(msg["hwnd"].ToString(), out reqHwnd);
+                    }
+                    FocusAntigravityWindow(reqHwnd);
+                }
+                else if (type == "dragStart")
+                {
+                    BeginManualDrag();
+                }
+                else if (type == "dragEnd")
+                {
+                    EndManualDrag();
+                }
+                else if (type == "hitRect")
+                {
+                    double x = msg.ContainsKey("x") ? Convert.ToDouble(msg["x"]) : 0;
+                    double y = msg.ContainsKey("y") ? Convert.ToDouble(msg["y"]) : 0;
+                    double w = msg.ContainsKey("w") ? Convert.ToDouble(msg["w"]) : 226;
+                    double h = msg.ContainsKey("h") ? Convert.ToDouble(msg["h"]) : 52;
+                    _hitRect = new Rect(x, y, Math.Max(40, w), Math.Max(30, h));
+                    if (msg.ContainsKey("expanded"))
+                    {
+                        SetExpandedState(Convert.ToBoolean(msg["expanded"]));
+                    }
+                }
+                else if (type == "prepareExpand" || type == "commitCollapse" || type == "setExpanded" || type == "setSize")
+                {
+                    // Fixed-size canvas + WM_NCHITTEST click-through: zero HWND resizing for silky 60fps!
+                }
+                else if (type == "updateConfig")
+                {
+                    if (msg.ContainsKey("visibilityMode") && msg["visibilityMode"] != null)
+                    {
+                        _config.VisibilityMode = msg["visibilityMode"].ToString();
+                        SyncTrayModeChecks();
+                    }
+                    if (msg.ContainsKey("skinId") && msg["skinId"] != null)
+                    {
+                        _config.SkinId = msg["skinId"].ToString();
+                    }
+                    if (msg.ContainsKey("language") && msg["language"] != null)
+                    {
+                        _config.Language = msg["language"].ToString();
+                        EnsureValidLanguage();
+                        ApplyTrayLocale();
+                    }
+                    if (msg.ContainsKey("muted"))
+                    {
+                        _config.Muted = Convert.ToBoolean(msg["muted"]);
+                    }
+                    if (msg.ContainsKey("milestones") && msg["milestones"] is System.Collections.ArrayList)
+                    {
+                        System.Collections.ArrayList arr = (System.Collections.ArrayList)msg["milestones"];
+                        List<int> ms = new List<int>();
+                        foreach (object o in arr)
+                        {
+                            int v;
+                            if (o != null && int.TryParse(o.ToString(), out v) && v > 0 && v <= 240)
+                            {
+                                ms.Add(v);
+                            }
+                        }
+                        ms.Sort();
+                        _config.Milestones = ms.ToArray();
+                    }
+                    SaveConfig();
+                    DiscoverSkins();
+                    UpdateOverlayVisibility(false);
+                }
+                else if (type == "openSkinsFolder")
+                {
+                    OpenSkinsFolder();
+                }
+                else if (type == "activityState")
+                {
+                    _hasActivity = msg.ContainsKey("active") && Convert.ToBoolean(msg["active"]);
+                    UpdateOverlayVisibility(false);
+                }
+                else if (type == "hideNow")
+                {
+                    _forceHidden = true;
+                    _previewForced = false;
+                    UpdateOverlayVisibility(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError("OnWebMessageReceived error: " + ex.Message);
+            }
+        }
+
+        private bool _collapseRequested;
+
+        private void SetExpandedState(bool expanded)
+        {
+            if (_isExpanded == expanded)
+            {
+                if (expanded) _collapseRequested = false;
+                return;
+            }
+            _isExpanded = expanded;
+            _outsideTicks = 0;
+            _collapseRequested = false;
+            if (_hoverGuardTimer != null)
+            {
+                if (expanded) _hoverGuardTimer.Start();
+                else _hoverGuardTimer.Stop();
+            }
+        }
+
+        private void StartHoverGuardTimer()
+        {
+            _hoverGuardTimer = new DispatcherTimer();
+            _hoverGuardTimer.Interval = TimeSpan.FromMilliseconds(90);
+            _hoverGuardTimer.Tick += delegate
+            {
+                if (!_isExpanded || _isDragging)
+                {
+                    _outsideTicks = 0;
+                    return;
+                }
+
+                POINT pt;
+                if (!GetCursorPos(out pt)) return;
+
+                double dpiX = 1.0, dpiY = 1.0;
+                PresentationSource ps = PresentationSource.FromVisual(this);
+                if (ps != null && ps.CompositionTarget != null)
+                {
+                    dpiX = ps.CompositionTarget.TransformToDevice.M11;
+                    dpiY = ps.CompositionTarget.TransformToDevice.M22;
+                }
+
+                double lx = (pt.X / dpiX) - Left;
+                double ly = (pt.Y / dpiY) - Top;
+
+                double grace = 10.0;
+                bool inside = (lx >= _hitRect.Left - grace) && (lx <= _hitRect.Right + grace) &&
+                              (ly >= _hitRect.Top - grace) && (ly <= _hitRect.Bottom + grace);
+
+                if (inside)
+                {
+                    _outsideTicks = 0;
+                    if (_collapseRequested)
+                    {
+                        _collapseRequested = false;
+                        PostToJs("{\"type\":\"cancelCollapse\"}");
+                    }
+                }
+                else
+                {
+                    _outsideTicks++;
+                    if (_outsideTicks >= 2 && !_collapseRequested)
+                    {
+                        _collapseRequested = true;
+                        PostToJs("{\"type\":\"beginCollapse\"}");
+                    }
+                }
+            };
+        }
+
+        private void OnDragRendering(object sender, EventArgs e)
+        {
+            if (!_isDragging) return;
+            if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
+            {
+                EndManualDrag();
+                return;
+            }
+
+            POINT pt;
+            if (GetCursorPos(out pt))
+            {
+                if (pt.X == _lastDragMouseX && pt.Y == _lastDragMouseY) return;
+                _lastDragMouseX = pt.X;
+                _lastDragMouseY = pt.Y;
+
+                int nx = _dragStartWinPhys.X + (pt.X - _dragStartScreen.X);
+                int ny = _dragStartWinPhys.Y + (pt.Y - _dragStartScreen.Y);
+                if (nx < _dragMinPhysX) nx = _dragMinPhysX;
+                if (nx > _dragMaxPhysX) nx = _dragMaxPhysX;
+                if (ny < _dragMinPhysY) ny = _dragMinPhysY;
+                if (ny > _dragMaxPhysY) ny = _dragMaxPhysY;
+
+                if (_selfHwnd != IntPtr.Zero)
+                {
+                    // Single atomic VSync-locked Win32 move (zero double-move & zero WPF timer jitter)
+                    SetWindowPos(_selfHwnd, IntPtr.Zero, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+        }
+
+        private void BeginManualDrag()
+        {
+            POINT pt;
+            if (!GetCursorPos(out pt)) return;
+
+            PresentationSource ps = PresentationSource.FromVisual(this);
+            if (ps != null && ps.CompositionTarget != null)
+            {
+                _cachedDpiX = ps.CompositionTarget.TransformToDevice.M11;
+                _cachedDpiY = ps.CompositionTarget.TransformToDevice.M22;
+            }
+
+            _dragStartScreen = pt;
+            _lastDragMouseX = pt.X;
+            _lastDragMouseY = pt.Y;
+            _dragStartWinPhys.X = (int)Math.Round(Left * _cachedDpiX);
+            _dragStartWinPhys.Y = (int)Math.Round(Top * _cachedDpiY);
+
+            Rect wa = GetVirtualBounds();
+            _dragMinPhysX = (int)Math.Round((wa.Left - _hitRect.Left + 4) * _cachedDpiX);
+            _dragMaxPhysX = (int)Math.Round((wa.Right - _hitRect.Right - 4) * _cachedDpiX);
+            _dragMinPhysY = (int)Math.Round((wa.Top - _hitRect.Top + 4) * _cachedDpiY);
+            _dragMaxPhysY = (int)Math.Round((wa.Bottom - _hitRect.Bottom - 4) * _cachedDpiY);
+
+            if (!_isDragging)
+            {
+                _isDragging = true;
+                CompositionTarget.Rendering += OnDragRendering;
+            }
+        }
+
+        private void EndManualDrag()
+        {
+            if (!_isDragging) return;
+            _isDragging = false;
+            CompositionTarget.Rendering -= OnDragRendering;
+
+            double visScreenX = Left + _hitRect.X;
+            double visScreenY = Top + _hitRect.Y;
+            double visW = _hitRect.Width;
+            double visH = _hitRect.Height;
+
+            ComputeAnchorFlags();
+            double desiredLocalX = _anchorRight ? (CanvasW - 20.0 - visW) : 20.0;
+            double desiredLocalY = _anchorBottom ? (CanvasH - 20.0 - visH) : 20.0;
+
+            Left = visScreenX - desiredLocalX;
+            Top = visScreenY - desiredLocalY;
+            _hitRect = new Rect(desiredLocalX, desiredLocalY, visW, visH);
+
+            _config.Left = Left;
+            _config.Top = Top;
+            _config.HasPosition = true;
+            SaveConfig();
+
+            Dictionary<string, object> anchorMsg = new Dictionary<string, object>();
+            anchorMsg["type"] = "anchor";
+            anchorMsg["anchorRight"] = _anchorRight;
+            anchorMsg["anchorBottom"] = _anchorBottom;
+            PostToJs(_json.Serialize(anchorMsg));
+        }
+
+        private void StartFocusMonitor()
+        {
+            _focusPollTimer = new DispatcherTimer();
+            _focusPollTimer.Interval = TimeSpan.FromMilliseconds(350);
+            _focusPollTimer.Tick += delegate
+            {
+                bool prevFg = _agyIsForeground;
+                _agyIsForeground = DetectAntigravityForeground();
+
+                _pollTickCount++;
+                // Refresh full AGY window list on a background thread every ~1.4s (never block WPF UI thread!)
+                if ((_pollTickCount % 4 == 0 || _agyIsForeground != prevFg) && Interlocked.CompareExchange(ref _enumInFlight, 1, 0) == 0)
+                {
+                    Task.Run(delegate
+                    {
+                        try
+                        {
+                            List<Dictionary<string, object>> wins = EnumerateAgyWindows();
+                            string sig = BuildWindowsSignature(wins);
+                            if (sig != _lastWindowsSignature)
+                            {
+                                _lastWindowsSignature = sig;
+                                Dispatcher.BeginInvoke(new Action(delegate
+                                {
+                                    _agyWindows = wins;
+                                    RebuildWindowsTraySubmenu();
+                                    Dictionary<string, object> wMsg = new Dictionary<string, object>();
+                                    wMsg["type"] = "agyWindows";
+                                    wMsg["windows"] = _agyWindows;
+                                    PostToJs(_json.Serialize(wMsg));
+                                    UpdateOverlayVisibility(false);
+                                }));
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            Interlocked.Exchange(ref _enumInFlight, 0);
+                        }
+                    });
+                }
+
+                if (_agyIsForeground != prevFg)
+                {
+                    Dictionary<string, object> fgMsg = new Dictionary<string, object>();
+                    fgMsg["type"] = "agyFocus";
+                    fgMsg["foreground"] = _agyIsForeground;
+                    PostToJs(_json.Serialize(fgMsg));
+
+                    if (_agyIsForeground)
+                    {
+                        _forceHidden = false;
+                        // User returned to AGY, cancel preview override in auto mode
+                        if (_config.VisibilityMode == "auto")
+                        {
+                            _previewForced = false;
+                        }
+                    }
+
+                    UpdateOverlayVisibility(false);
+                }
+            };
+            _focusPollTimer.Start();
+        }
+
+        private bool DetectAntigravityForeground()
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero || IsIconic(fg))
+            {
+                _lastCheckedFgHwnd = IntPtr.Zero;
+                _lastCheckedFgIsAgy = false;
+                return false;
+            }
+
+            if (fg == _lastCheckedFgHwnd)
+            {
+                return _lastCheckedFgIsAgy;
+            }
+
+            _lastCheckedFgHwnd = fg;
+            _lastCheckedFgIsAgy = false;
+
+            uint pid;
+            GetWindowThreadProcessId(fg, out pid);
+            if (pid == 0) return false;
+
+            try
+            {
+                using (Process proc = Process.GetProcessById((int)pid))
+                {
+                    if (IsAntigravityProcessName(proc.ProcessName))
+                    {
+                        _lastAgyHwnd = fg;
+                        _lastCheckedFgIsAgy = true;
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static bool IsAntigravityProcessName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            return name.IndexOf("Antigravity", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private void UpdateOverlayVisibility(bool instant)
+        {
+            bool shouldShow;
+            if (_forceHidden)
+            {
+                shouldShow = false;
+            }
+            else if (_config.VisibilityMode == "always" || _previewForced)
+            {
+                shouldShow = true;
+            }
+            else
+            {
+                // Auto mode: hide while AGY is focused in foreground; surface whenever AGY is minimized or in background
+                bool agyOpen = _agyWindows.Count > 0 || _hasActivity;
+                shouldShow = !_agyIsForeground && agyOpen;
+            }
+
+            if (shouldShow == _isOverlayShown && !instant)
+            {
+                return;
+            }
+
+            _isOverlayShown = shouldShow;
+
+            if (shouldShow)
+            {
+                if (!IsVisible)
+                {
+                    Show();
+                }
+                Topmost = false;
+                Topmost = true;
+
+                if (instant)
+                {
+                    BeginAnimation(OpacityProperty, null);
+                    Opacity = 1.0;
+                }
+                else
+                {
+                    DoubleAnimation anim = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(220));
+                    anim.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                    BeginAnimation(OpacityProperty, anim);
+                }
+            }
+            else
+            {
+                if (_isExpanded)
+                {
+                    SetExpandedState(false);
+                }
+
+                if (instant)
+                {
+                    BeginAnimation(OpacityProperty, null);
+                    Opacity = 0.0;
+                    Hide();
+                }
+                else
+                {
+                    DoubleAnimation anim = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(180));
+                    anim.Completed += delegate
+                    {
+                        if (!_isOverlayShown)
+                        {
+                            Hide();
+                        }
+                    };
+                    BeginAnimation(OpacityProperty, anim);
+                }
+            }
+        }
+
+        private List<Dictionary<string, object>> EnumerateAgyWindows()
+        {
+            List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
+            IntPtr fg = GetForegroundWindow();
+            Regex remoteRx = new Regex(@"\((SSH|WSL|Remote|Container|Tunnel):\s*([^)]+)\)\s*$", RegexOptions.IgnoreCase);
+
+            // Fast lookup of Antigravity PIDs once instead of calling GetProcessById 200+ times
+            HashSet<uint> agyPids = new HashSet<uint>();
+            try
+            {
+                Process[] agyProcs = Process.GetProcessesByName("Antigravity");
+                foreach (Process ap in agyProcs)
+                {
+                    agyPids.Add((uint)ap.Id);
+                    ap.Dispose();
+                }
+            }
+            catch { }
+
+            if (agyPids.Count == 0) return list;
+
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(hWnd) && !IsIconic(hWnd)) return true;
+
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (!agyPids.Contains(pid)) return true;
+
+                try
+                {
+                    StringBuilder cls = new StringBuilder(128);
+                    GetClassName(hWnd, cls, cls.Capacity);
+                    if (!string.Equals(cls.ToString(), "Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+
+                    StringBuilder titleSb = new StringBuilder(512);
+                    GetWindowText(hWnd, titleSb, titleSb.Capacity);
+                    string rawTitle = titleSb.ToString().Trim();
+                    if (rawTitle.Length == 0) return true;
+
+                    string hostType = "local";
+                    string hostName = "";
+                    string displayTitle = rawTitle;
+
+                    Match m = remoteRx.Match(rawTitle);
+                    if (m.Success)
+                    {
+                        hostType = m.Groups[1].Value.ToLowerInvariant();
+                        hostName = m.Groups[2].Value.Trim();
+                        displayTitle = rawTitle.Substring(0, m.Index).Trim();
+                        if (displayTitle.EndsWith("-")) displayTitle = displayTitle.TrimEnd('-', ' ');
+                    }
+
+                    bool isMin = IsIconic(hWnd);
+                    bool isActive = (hWnd == fg) && !isMin;
+
+                    Dictionary<string, object> item = new Dictionary<string, object>();
+                    item["hwnd"] = hWnd.ToInt64();
+                    item["rawTitle"] = rawTitle;
+                    item["title"] = displayTitle.Length > 0 ? displayTitle : rawTitle;
+                    item["hostType"] = hostType;
+                    item["hostName"] = hostName;
+                    item["minimized"] = isMin;
+                    item["active"] = isActive;
+                    list.Add(item);
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+
+            return list;
+        }
+
+        private static string BuildWindowsSignature(List<Dictionary<string, object>> wins)
+        {
+            StringBuilder sb = new StringBuilder();
+            foreach (Dictionary<string, object> w in wins)
+            {
+                sb.Append(w["hwnd"]).Append('|')
+                  .Append(w["rawTitle"]).Append('|')
+                  .Append(w["minimized"]).Append('|')
+                  .Append(w["active"]).Append(';');
+            }
+            return sb.ToString();
+        }
+
+        private void RebuildWindowsTraySubmenu()
+        {
+            if (_focusItem == null) return;
+            Action update = delegate
+            {
+                _focusItem.DropDownItems.Clear();
+                if (_agyWindows.Count <= 1) return;
+
+                foreach (Dictionary<string, object> w in _agyWindows)
+                {
+                    long hwndVal = Convert.ToInt64(w["hwnd"]);
+                    string hostType = w["hostType"].ToString();
+                    string hostName = w["hostName"].ToString();
+                    string title = w["title"].ToString();
+                    if (title.Length > 34) title = title.Substring(0, 31) + "...";
+
+                    string tag = hostType == "local"
+                        ? T("winLocal", "LOCAL")
+                        : (hostType.ToUpperInvariant() + ": " + hostName);
+                    bool isMin = Convert.ToBoolean(w["minimized"]);
+                    bool isAct = Convert.ToBoolean(w["active"]);
+                    string stateTxt = isAct ? T("winActive", "Active") : (isMin ? T("winMinimized", "Minimized") : T("winBg", "Background"));
+
+                    Forms.ToolStripMenuItem sub = new Forms.ToolStripMenuItem(
+                        string.Format("[{0}] {1} ({2})", tag, title, stateTxt));
+                    sub.Checked = isAct;
+                    long captured = hwndVal;
+                    sub.Click += delegate { FocusAntigravityWindow(captured); };
+                    _focusItem.DropDownItems.Add(sub);
+                }
+            };
+            if (Dispatcher.CheckAccess()) update();
+            else Dispatcher.BeginInvoke(update);
+        }
+
+        private void FocusAntigravityWindow(long specificHwnd)
+        {
+            IntPtr target = IntPtr.Zero;
+
+            if (specificHwnd != 0)
+            {
+                IntPtr req = new IntPtr(specificHwnd);
+                if (IsWindow(req))
+                {
+                    target = req;
+                }
+            }
+
+            if (target == IntPtr.Zero && _lastAgyHwnd != IntPtr.Zero && IsWindow(_lastAgyHwnd))
+            {
+                target = _lastAgyHwnd;
+            }
+
+            if (target == IntPtr.Zero && _agyWindows.Count > 0)
+            {
+                target = new IntPtr(Convert.ToInt64(_agyWindows[0]["hwnd"]));
+            }
+
+            if (target == IntPtr.Zero)
+            {
+                Process[] procs = Process.GetProcesses();
+                foreach (Process p in procs)
+                {
+                    try
+                    {
+                        if (IsAntigravityProcessName(p.ProcessName) && p.MainWindowHandle != IntPtr.Zero)
+                        {
+                            target = p.MainWindowHandle;
+                            if (!string.IsNullOrEmpty(p.MainWindowTitle))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            if (target == IntPtr.Zero)
+            {
+                // Fallback: enumerate top-level windows belonging to Antigravity
+                EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+                {
+                    if (!IsWindowVisible(hWnd) && !IsIconic(hWnd)) return true;
+                    uint pid;
+                    GetWindowThreadProcessId(hWnd, out pid);
+                    try
+                    {
+                        Process p = Process.GetProcessById((int)pid);
+                        if (IsAntigravityProcessName(p.ProcessName))
+                        {
+                            StringBuilder sb = new StringBuilder(256);
+                            GetWindowText(hWnd, sb, sb.Capacity);
+                            if (sb.Length > 0)
+                            {
+                                target = hWnd;
+                                return false;
+                            }
+                        }
+                    }
+                    catch { }
+                    return true;
+                }, IntPtr.Zero);
+            }
+
+            if (target != IntPtr.Zero)
+            {
+                if (IsIconic(target))
+                {
+                    ShowWindow(target, SW_RESTORE);
+                }
+                else
+                {
+                    ShowWindow(target, SW_SHOW);
+                }
+
+                IntPtr fg = GetForegroundWindow();
+                uint unusedPid;
+                uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out unusedPid) : 0;
+                uint curThread = GetCurrentThreadId();
+                uint targetThread = GetWindowThreadProcessId(target, out unusedPid);
+
+                if (fgThread != 0 && fgThread != curThread) AttachThreadInput(curThread, fgThread, true);
+                if (targetThread != 0 && targetThread != curThread) AttachThreadInput(curThread, targetThread, true);
+
+                BringWindowToTop(target);
+                SetForegroundWindow(target);
+
+                if (fgThread != 0 && fgThread != curThread) AttachThreadInput(curThread, fgThread, false);
+                if (targetThread != 0 && targetThread != curThread) AttachThreadInput(curThread, targetThread, false);
+            }
+        }
+
+        private void StartLoopbackHttpServer()
+        {
+            Task.Run(delegate
+            {
+                try
+                {
+                    _loopbackListener = new TcpListener(IPAddress.Loopback, 47891);
+                    _loopbackListener.Start();
+                    while (!_pipeCts.IsCancellationRequested)
+                    {
+                        TcpClient client = _loopbackListener.AcceptTcpClient();
+                        Task.Run(delegate { HandleLoopbackHttpClient(client); });
+                    }
+                }
+                catch
+                {
+                    // Port busy or closed on shutdown — Named Pipe still handles all local events
+                }
+            });
+        }
+
+        private void HandleLoopbackHttpClient(TcpClient client)
+        {
+            try
+            {
+                using (client)
+                {
+                    client.ReceiveTimeout = 1500;
+                    using (NetworkStream ns = client.GetStream())
+                    {
+                        byte[] buf = new byte[65536];
+                        MemoryStream ms = new MemoryStream();
+                        int read;
+                        int headerEnd = -1;
+                        int contentLength = 0;
+
+                        while ((read = ns.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            ms.Write(buf, 0, read);
+                            byte[] all = ms.ToArray();
+                            if (headerEnd < 0)
+                            {
+                                string headStr = Encoding.ASCII.GetString(all);
+                                int idx = headStr.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                                if (idx >= 0)
+                                {
+                                    headerEnd = idx + 4;
+                                    Match m = Regex.Match(headStr.Substring(0, idx), @"Content-Length:\s*(\d+)", RegexOptions.IgnoreCase);
+                                    if (m.Success) int.TryParse(m.Groups[1].Value, out contentLength);
+                                }
+                            }
+                            if (headerEnd >= 0 && (all.Length - headerEnd) >= contentLength)
+                            {
+                                break;
+                            }
+                            if (ms.Length > 256 * 1024) break;
+                        }
+
+                        if (headerEnd >= 0)
+                        {
+                            byte[] all = ms.ToArray();
+                            int bodyLen = Math.Max(0, all.Length - headerEnd);
+                            string body = Encoding.UTF8.GetString(all, headerEnd, bodyLen).Trim();
+                            if (body.StartsWith("{"))
+                            {
+                                HandleIncomingHookJson(body);
+                            }
+                        }
+
+                        byte[] resp = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                        ns.Write(resp, 0, resp.Length);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void StartPipeServer()
+        {
+            Task.Run(delegate
+            {
+                while (!_pipeCts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        using (NamedPipeServerStream server = new NamedPipeServerStream(
+                            PipeName,
+                            PipeDirection.In,
+                            NamedPipeServerStream.MaxAllowedServerInstances,
+                            PipeTransmissionMode.Byte,
+                            PipeOptions.Asynchronous))
+                        {
+                            server.WaitForConnection();
+                            using (StreamReader reader = new StreamReader(server, Encoding.UTF8))
+                            {
+                                string line;
+                                while ((line = reader.ReadLine()) != null)
+                                {
+                                    string trimmed = line.Trim();
+                                    if (trimmed.Length > 0)
+                                    {
+                                        HandleIncomingHookJson(trimmed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        Thread.Sleep(80);
+                    }
+                }
+            });
+        }
+
+        private void DrainPendingEventsFile()
+        {
+            try
+            {
+                string path = Path.Combine(_dataDir, "pending_events.jsonl");
+                if (!File.Exists(path)) return;
+                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                File.Delete(path);
+                foreach (string line in lines)
+                {
+                    string trimmed = line.Trim();
+                    if (trimmed.Length > 0)
+                    {
+                        HandleIncomingHookJson(trimmed);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void HandleIncomingHookJson(string rawJson)
+        {
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                try
+                {
+                    Dictionary<string, object> parsed = _json.Deserialize<Dictionary<string, object>>(rawJson);
+                    if (parsed != null && parsed.ContainsKey("_cmd") && parsed["_cmd"] != null)
+                    {
+                        string cmd = parsed["_cmd"].ToString();
+                        if (cmd == "show")
+                        {
+                            _forceHidden = false;
+                            _previewForced = true;
+                            UpdateOverlayVisibility(false);
+                            return;
+                        }
+                        if (cmd == "demo")
+                        {
+                            string phase = parsed.ContainsKey("phase") && parsed["phase"] != null ? parsed["phase"].ToString() : "working";
+                            SendDemoEvent(phase);
+                            return;
+                        }
+                        if (cmd == "mode" && parsed.ContainsKey("value") && parsed["value"] != null)
+                        {
+                            _config.VisibilityMode = parsed["value"].ToString();
+                            SaveConfig();
+                            SyncTrayModeChecks();
+                            PushInitPayload();
+                            UpdateOverlayVisibility(false);
+                            return;
+                        }
+                    }
+                }
+                catch { }
+
+                _hasActivity = true;
+                _forceHidden = false;
+
+                string envelope = "{\"type\":\"hookEvent\",\"event\":" + rawJson + "}";
+                if (_webReady)
+                {
+                    PostToJs(envelope);
+                }
+                else
+                {
+                    _queuedEvents.Enqueue(envelope);
+                }
+
+                UpdateOverlayVisibility(false);
+            }));
+        }
+
+        private void SendDemoEvent(string demoPhase)
+        {
+            _hasActivity = true;
+            _forceHidden = false;
+            _previewForced = true;
+
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "demo";
+            msg["phase"] = demoPhase;
+            PostToJs(_json.Serialize(msg));
+            UpdateOverlayVisibility(false);
+        }
+
+        private void PostToJs(string json)
+        {
+            if (!_webReady || _webView == null || _webView.CoreWebView2 == null)
+            {
+                return;
+            }
+            try
+            {
+                _webView.CoreWebView2.PostWebMessageAsJson(json);
+            }
+            catch
+            {
+            }
+        }
+
+        private void InitTrayIcon()
+        {
+            _trayIcon = new Forms.NotifyIcon();
+            _trayIcon.Text = "Peri — Antigravity Floating Companion";
+            _trayIcon.Icon = CreatePeriIcon();
+            _trayIcon.Visible = true;
+
+            Forms.ContextMenuStrip menu = new Forms.ContextMenuStrip();
+
+            _toggleItem = new Forms.ToolStripMenuItem();
+            _toggleItem.Click += delegate
+            {
+                if (_isOverlayShown)
+                {
+                    _forceHidden = true;
+                    _previewForced = false;
+                }
+                else
+                {
+                    _forceHidden = false;
+                    _previewForced = true;
+                }
+                UpdateOverlayVisibility(false);
+            };
+            menu.Items.Add(_toggleItem);
+
+            _focusItem = new Forms.ToolStripMenuItem();
+            _focusItem.Click += delegate
+            {
+                if (_focusItem.DropDownItems.Count == 0)
+                {
+                    FocusAntigravityWindow(0);
+                }
+            };
+            menu.Items.Add(_focusItem);
+
+            menu.Items.Add(new Forms.ToolStripSeparator());
+
+            _modeAutoItem = new Forms.ToolStripMenuItem();
+            _modeAutoItem.Click += delegate
+            {
+                _config.VisibilityMode = "auto";
+                _previewForced = false;
+                SaveConfig();
+                SyncTrayModeChecks();
+                PushInitPayload();
+                UpdateOverlayVisibility(false);
+            };
+            menu.Items.Add(_modeAutoItem);
+
+            _modeAlwaysItem = new Forms.ToolStripMenuItem();
+            _modeAlwaysItem.Click += delegate
+            {
+                _config.VisibilityMode = "always";
+                _forceHidden = false;
+                SaveConfig();
+                SyncTrayModeChecks();
+                PushInitPayload();
+                UpdateOverlayVisibility(false);
+            };
+            menu.Items.Add(_modeAlwaysItem);
+            SyncTrayModeChecks();
+
+            menu.Items.Add(new Forms.ToolStripSeparator());
+
+            _skinsMenu = new Forms.ToolStripMenuItem();
+            menu.Items.Add(_skinsMenu);
+
+            _openSkinsItem = new Forms.ToolStripMenuItem();
+            _openSkinsItem.Click += delegate { OpenSkinsFolder(); };
+            menu.Items.Add(_openSkinsItem);
+
+            _langMenu = new Forms.ToolStripMenuItem();
+            menu.Items.Add(_langMenu);
+
+            _demoMenu = new Forms.ToolStripMenuItem();
+            _demoWorkItem = new Forms.ToolStripMenuItem();
+            _demoWorkItem.Click += delegate { SendDemoEvent("working"); };
+            _demoDoneItem = new Forms.ToolStripMenuItem();
+            _demoDoneItem.Click += delegate { SendDemoEvent("done"); };
+            _demoWait5Item = new Forms.ToolStripMenuItem();
+            _demoWait5Item.Click += delegate { SendDemoEvent("wait5"); };
+            _demoErrItem = new Forms.ToolStripMenuItem();
+            _demoErrItem.Click += delegate { SendDemoEvent("error"); };
+            _demoMenu.DropDownItems.Add(_demoWorkItem);
+            _demoMenu.DropDownItems.Add(_demoDoneItem);
+            _demoMenu.DropDownItems.Add(_demoWait5Item);
+            _demoMenu.DropDownItems.Add(_demoErrItem);
+            menu.Items.Add(_demoMenu);
+
+            menu.Items.Add(new Forms.ToolStripSeparator());
+
+            _quitItem = new Forms.ToolStripMenuItem();
+            _quitItem.Click += delegate
+            {
+                _trayIcon.Visible = false;
+                Close();
+                Application.Current.Shutdown();
+            };
+            menu.Items.Add(_quitItem);
+
+            ApplyTrayLocale();
+
+            _trayIcon.ContextMenuStrip = menu;
+            _trayIcon.MouseClick += delegate(object s, Forms.MouseEventArgs args)
+            {
+                if (args.Button == Forms.MouseButtons.Left)
+                {
+                    if (_isOverlayShown)
+                    {
+                        _forceHidden = true;
+                        _previewForced = false;
+                    }
+                    else
+                    {
+                        _forceHidden = false;
+                        _previewForced = true;
+                    }
+                    UpdateOverlayVisibility(false);
+                }
+            };
+        }
+
+        private void ApplyTrayLocale()
+        {
+            if (_toggleItem == null) return;
+            Action apply = delegate
+            {
+                _toggleItem.Text = T("trayToggle", "Show / Hide Peri");
+                _focusItem.Text = T("trayFocusAgy", "Focus Antigravity Window");
+                _modeAutoItem.Text = T("trayModeAuto", "Auto Mode");
+                _modeAlwaysItem.Text = T("trayModeAlways", "Always On Top");
+                _skinsMenu.Text = T("traySkins", "Switch Skin");
+                _openSkinsItem.Text = T("trayOpenSkins", "Open Skins Folder");
+                _langMenu.Text = T("trayLanguage", "Language");
+                _demoMenu.Text = T("trayDemo", "Preview States");
+                _demoWorkItem.Text = T("trayDemoWorking", "Working");
+                _demoDoneItem.Text = T("trayDemoDone", "Just Finished");
+                _demoWait5Item.Text = T("trayDemoWait5", "Waiting 5m");
+                _demoErrItem.Text = T("trayDemoError", "Tool Error");
+                _quitItem.Text = T("trayQuit", "Quit Peri");
+
+                _langMenu.DropDownItems.Clear();
+                foreach (Dictionary<string, object> loc in _locales)
+                {
+                    string id = loc.ContainsKey("id") && loc["id"] != null ? loc["id"].ToString() : "";
+                    string name = loc.ContainsKey("name") && loc["name"] != null ? loc["name"].ToString() : id;
+                    Forms.ToolStripMenuItem item = new Forms.ToolStripMenuItem(name);
+                    item.Checked = string.Equals(id, _config.Language, StringComparison.OrdinalIgnoreCase);
+                    string capturedId = id;
+                    item.Click += delegate
+                    {
+                        _config.Language = capturedId;
+                        SaveConfig();
+                        PushInitPayload();
+                    };
+                    _langMenu.DropDownItems.Add(item);
+                }
+            };
+            if (Dispatcher.CheckAccess()) apply();
+            else Dispatcher.BeginInvoke(apply);
+        }
+
+        private void SyncTrayModeChecks()
+        {
+            if (_modeAutoItem != null) _modeAutoItem.Checked = (_config.VisibilityMode == "auto");
+            if (_modeAlwaysItem != null) _modeAlwaysItem.Checked = (_config.VisibilityMode == "always");
+        }
+
+        private void OpenSkinsFolder()
+        {
+            try
+            {
+                string skinsDir = Path.Combine(_pluginRoot, "skins");
+                if (Directory.Exists(skinsDir))
+                {
+                    Process.Start("explorer.exe", skinsDir);
+                }
+            }
+            catch { }
+        }
+
+        private static System.Drawing.Icon CreatePeriIcon()
+        {
+            Bitmap bmp = new Bitmap(32, 32);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(System.Drawing.Color.Transparent);
+
+                using (SolidBrush bg = new SolidBrush(System.Drawing.Color.FromArgb(240, 12, 18, 34)))
+                {
+                    g.FillEllipse(bg, 2, 2, 28, 28);
+                }
+                using (System.Drawing.Pen ring = new System.Drawing.Pen(System.Drawing.Color.FromArgb(230, 56, 189, 248), 2.2f))
+                {
+                    g.TranslateTransform(16, 16);
+                    g.RotateTransform(-26f);
+                    g.DrawEllipse(ring, -11, -5, 22, 10);
+                    g.ResetTransform();
+                }
+                using (SolidBrush core = new SolidBrush(System.Drawing.Color.FromArgb(255, 125, 211, 252)))
+                {
+                    g.FillEllipse(core, 11, 11, 10, 10);
+                }
+                using (SolidBrush sat = new SolidBrush(System.Drawing.Color.FromArgb(255, 52, 211, 153)))
+                {
+                    g.FillEllipse(sat, 22, 9, 5, 5);
+                }
+            }
+            IntPtr hIcon = bmp.GetHicon();
+            System.Drawing.Icon icon = (System.Drawing.Icon)System.Drawing.Icon.FromHandle(hIcon).Clone();
+            DestroyIcon(hIcon);
+            bmp.Dispose();
+            return icon;
+        }
+
+        private PeriConfig LoadConfig()
+        {
+            try
+            {
+                if (File.Exists(_configPath))
+                {
+                    string txt = File.ReadAllText(_configPath, Encoding.UTF8);
+                    PeriConfig cfg = _json.Deserialize<PeriConfig>(txt);
+                    if (cfg != null)
+                    {
+                        if (string.IsNullOrEmpty(cfg.VisibilityMode)) cfg.VisibilityMode = "auto";
+                        if (string.IsNullOrEmpty(cfg.SkinId)) cfg.SkinId = "peri-obsidian";
+                        if (cfg.Milestones == null || cfg.Milestones.Length == 0) cfg.Milestones = new int[] { 5, 10, 20 };
+                        return cfg;
+                    }
+                }
+            }
+            catch { }
+            return new PeriConfig();
+        }
+
+        private void SaveConfig()
+        {
+            try
+            {
+                File.WriteAllText(_configPath, _json.Serialize(_config), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private void LogError(string msg)
+        {
+            try
+            {
+                string logPath = Path.Combine(_dataDir, "peri.log");
+                File.AppendAllText(logPath, DateTime.Now.ToString("s") + " " + msg + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            _pipeCts.Cancel();
+            if (_loopbackListener != null)
+            {
+                try { _loopbackListener.Stop(); } catch { }
+            }
+            if (_focusPollTimer != null) _focusPollTimer.Stop();
+            if (_isDragging) CompositionTarget.Rendering -= OnDragRendering;
+            if (_hoverGuardTimer != null) _hoverGuardTimer.Stop();
+            if (_trayIcon != null)
+            {
+                _trayIcon.Visible = false;
+                _trayIcon.Dispose();
+            }
+        }
+
+        private static double Clamp(double val, double min, double max)
+        {
+            if (val < min) return min;
+            if (val > max) return max;
+            return val;
+        }
+
+        #region Win32 Interop
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+        private const int WM_MOUSEACTIVATE = 0x0021;
+        private const int WM_NCHITTEST = 0x0084;
+        private const int HTTRANSPARENT = -1;
+        private const int MA_NOACTIVATE = 3;
+        private const int SW_SHOW = 5;
+        private const int SW_RESTORE = 9;
+        private const int VK_LBUTTON = 0x01;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X; public int Y; }
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+        #endregion
+    }
+
+    internal static class Program
+    {
+        private const string MutexName = "Local\\AgyPeriDaemonMutex";
+
+        [STAThread]
+        private static void Main(string[] args)
+        {
+            bool showNow = false;
+            if (args != null)
+            {
+                foreach (string a in args)
+                {
+                    if (string.Equals(a, "--show", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(a, "--demo", StringComparison.OrdinalIgnoreCase))
+                    {
+                        showNow = true;
+                    }
+                }
+            }
+
+            bool createdNew;
+            using (Mutex mutex = new Mutex(true, MutexName, out createdNew))
+            {
+                if (!createdNew)
+                {
+                    // Signal existing instance to surface immediately
+                    try
+                    {
+                        using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", "AgyPeriEvents", PipeDirection.Out))
+                        {
+                            pipe.Connect(300);
+                            byte[] bytes = Encoding.UTF8.GetBytes("{\"_cmd\":\"show\"}\n");
+                            pipe.Write(bytes, 0, bytes.Length);
+                            pipe.Flush();
+                        }
+                    }
+                    catch { }
+                    return;
+                }
+
+                string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+                string pluginRoot = Path.GetFullPath(Path.Combine(exeDir, ".."));
+                if (!Directory.Exists(Path.Combine(pluginRoot, "ui")))
+                {
+                    pluginRoot = exeDir;
+                }
+
+                Application app = new Application();
+                app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                PeriWindow win = new PeriWindow(pluginRoot, showNow);
+                app.Run(win);
+            }
+        }
+    }
+}
