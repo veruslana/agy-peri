@@ -14,6 +14,7 @@
   };
 
   const MILESTONE_CHOICES = [3, 5, 10, 15, 20];
+  const MAX_WAIT_DISPLAY_MIN = 30;
 
   const state = {
     config: {
@@ -504,6 +505,7 @@
     if (session.phase === "working") return "working";
     if (session.phase === "done") {
       const waitMin = session.doneAtMs ? (now - session.doneAtMs) / 60000 : 0;
+      if (waitMin >= MAX_WAIT_DISPLAY_MIN) return "idle";
       const msList = (state.config.Milestones || [5, 10, 20]).slice().sort((a, b) => a - b);
       const warmAt = msList[0] || 5;
       const hotAt = msList[1] || warmAt * 2;
@@ -693,7 +695,11 @@
     for (const w of state.agyWindows) {
       const linked = findBestSessionForWindow(w);
       const isWorking = linked && (linked.phase === "thinking" || linked.phase === "working");
-      const isDone = linked && linked.phase === "done" && linked.doneAtMs > 0;
+      const isDone =
+        linked &&
+        linked.phase === "done" &&
+        linked.doneAtMs > 0 &&
+        now - linked.doneAtMs < MAX_WAIT_DISPLAY_MIN * 60000;
 
       const btn = document.createElement("button");
       btn.type = "button";
@@ -779,12 +785,14 @@
 
     if (s && s.phase === "done" && s.doneAtMs > 0 && !s.seen) {
       const waitMin = Math.floor((now - s.doneAtMs) / 60000);
-      const milestones = state.config.Milestones || [5, 10, 20];
-      for (const m of milestones) {
-        if (waitMin >= m && !s.firedMilestones.has(m)) {
-          s.firedMilestones.add(m);
-          playChime("milestone");
-          triggerRippleAndNudge();
+      if (waitMin < MAX_WAIT_DISPLAY_MIN) {
+        const milestones = state.config.Milestones || [5, 10, 20];
+        for (const m of milestones) {
+          if (waitMin >= m && !s.firedMilestones.has(m)) {
+            s.firedMilestones.add(m);
+            playChime("milestone");
+            triggerRippleAndNudge();
+          }
         }
       }
     }
@@ -883,28 +891,39 @@
     } else if (s.phase === "done") {
       const waitMs = s.doneAtMs ? now - s.doneAtMs : 0;
       const waitMin = Math.floor(waitMs / 60000);
-      const doneTitle = waitMin >= 5 ? t("doneTitleMin", { m: waitMin }) : t("doneTitle");
+      const overCap = waitMin >= MAX_WAIT_DISPLAY_MIN;
+      const doneTitle = !overCap && waitMin >= 5 ? t("doneTitleMin", { m: waitMin }) : t("doneTitle");
 
       elCapsuleLabel.textContent = hostPrefix + doneTitle;
-      elCapsuleTimer.textContent = "+" + formatDuration(waitMs);
+      elCapsuleTimer.textContent = overCap ? "" : "+" + formatDuration(waitMs);
       elCapsuleSub.textContent = s.responsePreview || t("doneWorkCost", { t: formatDuration(s.lastWorkMs) });
       elWaveBars.classList.add("hidden");
       elQuickReturn.classList.remove("hidden");
 
       elCharLabel.textContent = hostPrefix + t("doneShort");
-      elCharTimer.textContent = "+" + formatDuration(waitMs);
-      elCharSpeech.textContent = waitMin >= 5 ? t("charSpeechWait", { m: waitMin }) : t("charSpeechDone");
-      elCharSpeech.classList.remove("hidden");
+      elCharTimer.textContent = overCap ? "" : "+" + formatDuration(waitMs);
+      if (overCap) {
+        elCharSpeech.classList.add("hidden");
+      } else {
+        elCharSpeech.textContent = waitMin >= 5 ? t("charSpeechWait", { m: waitMin }) : t("charSpeechDone");
+        elCharSpeech.classList.remove("hidden");
+      }
 
-      elCardStatePill.textContent = hostPrefix + (waitMin >= 5 ? t("doneWaitPill", { m: waitMin }) : t("donePill"));
+      elCardStatePill.textContent = hostPrefix + (!overCap && waitMin >= 5 ? t("doneWaitPill", { m: waitMin }) : t("donePill"));
       elTileWork.classList.remove("active");
-      elTileWait.classList.add("active");
+      elTileWait.classList.toggle("active", !overCap);
       elWorkTimerVal.textContent = formatDuration(s.lastWorkMs);
       elWorkTimerSub.textContent = t("tileWorkDoneSteps", { n: s.stepCount });
-      elWaitTimerVal.textContent = "+" + formatDuration(waitMs);
-      elWaitTimerVal.classList.remove("muted");
-      const nextMs = (state.config.Milestones || []).find((m) => m > waitMin);
-      elWaitTimerSub.textContent = nextMs ? t("tileWaitNext", { m: nextMs }) : t("tileWaitClear");
+      if (overCap) {
+        elWaitTimerVal.textContent = "--:--";
+        elWaitTimerVal.classList.add("muted");
+        elWaitTimerSub.textContent = t("tileWaitIdle");
+      } else {
+        elWaitTimerVal.textContent = "+" + formatDuration(waitMs);
+        elWaitTimerVal.classList.remove("muted");
+        const nextMs = (state.config.Milestones || []).find((m) => m > waitMin);
+        elWaitTimerSub.textContent = nextMs ? t("tileWaitNext", { m: nextMs }) : t("tileWaitClear");
+      }
       elActivityBadge.textContent = "DONE";
       elActivityText.textContent = s.responsePreview || s.prompt || t("doneDetailFallback");
       elStepBarWrap.classList.add("hidden");
