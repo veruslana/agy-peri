@@ -83,6 +83,8 @@
     "winActive": "前台",
     "winMinimized": "最小化",
     "winBg": "后台",
+    "tasksSection": "活跃会话 ({n})",
+    "tasksBadge": "{n}任务",
     "settingsTitle": "偏好设置",
     "settingsBack": "返回",
     "btnSettingsTitle": "皮肤、提醒与语言设置",

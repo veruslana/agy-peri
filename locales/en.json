@@ -83,6 +83,8 @@
     "winActive": "Active",
     "winMinimized": "Minimized",
     "winBg": "Background",
+    "tasksSection": "Active Sessions ({n})",
+    "tasksBadge": "{n}T",
     "settingsTitle": "Preferences",
     "settingsBack": "Back",
     "btnSettingsTitle": "Skins, reminders & language",

@@ -32,10 +32,12 @@
     overlayVisible: true,
     sessions: new Map(),
     selectedSessionId: null,
+    userPinnedSessionId: null,
     morphPhase: "collapsed", // collapsed | expanded | collapsing
     settingsOpen: false,
     lastCharAssetKey: "",
     lastWindowsRenderSig: "",
+    lastTasksRenderSig: "",
     spriteAnimTimer: null,
     spriteAnimFn: null,
     spriteAnimIntervalMs: 220,
@@ -87,6 +89,9 @@
   const elStepBarWrap = $("stepBarWrap");
   const elStepBarFill = $("stepBarFill");
   const elHistoryRow = $("historyRow");
+  const elTasksBox = $("tasksBox");
+  const elTasksHeader = $("tasksHeader");
+  const elTasksList = $("tasksList");
   const elWindowsBox = $("windowsBox");
   const elWindowsHeader = $("windowsHeader");
   const elWindowsList = $("windowsList");
@@ -181,6 +186,7 @@
     elBtnFocusAgyText.textContent = t("btnFocusAgy");
     renderSkinPills();
     renderLangPills();
+    renderTasksBox(true);
     renderWindowsBox(true);
   }
 
@@ -396,7 +402,11 @@
       }
     }
 
-    state.selectedSessionId = s.id;
+    // Auto-focus newly urgent events (finished or asking for input), otherwise keep user's active pick
+    const isUrgent = name === "Stop" || (name === "PreToolUse" && ev.toolName === "ask_question");
+    if (isUrgent || !state.userPinnedSessionId || !isSessionActive(state.sessions.get(state.userPinnedSessionId), now)) {
+      state.selectedSessionId = s.id;
+    }
     renderAll();
   }
 
@@ -478,30 +488,67 @@
       s.detailKind = "error";
       triggerRippleAndNudge();
     }
-    state.selectedSessionId = s.id;
+    // Auto-focus newly urgent events (finished or asking for input), otherwise keep user's active pick
+    const isUrgent = name === "Stop" || (name === "PreToolUse" && ev.toolName === "ask_question");
+    if (isUrgent || !state.userPinnedSessionId || !isSessionActive(state.sessions.get(state.userPinnedSessionId), now)) {
+      state.selectedSessionId = s.id;
+    }
     renderAll();
+  }
+
+  function isSessionActive(s, now) {
+    if (!s) return false;
+    if (s.phase === "thinking" || s.phase === "working" || s.phase === "waiting_input" || s.phase === "error") {
+      return true;
+    }
+    if (s.phase === "done" && !s.seen && s.doneAtMs > 0 && now - s.doneAtMs < MAX_WAIT_DISPLAY_MIN * 60000) {
+      return true;
+    }
+    return false;
+  }
+
+  function getActiveSessions(now) {
+    const arr = [];
+    for (const s of state.sessions.values()) {
+      if (isSessionActive(s, now)) arr.push(s);
+    }
+    arr.sort((a, b) => {
+      const score = (x) =>
+        x.phase === "waiting_input" ? 400 :
+        (x.phase === "done" && !x.seen) ? 320 :
+        (x.phase === "working" || x.phase === "thinking") ? 280 :
+        x.phase === "error" ? 250 : 100;
+      const diff = score(b) - score(a);
+      return diff !== 0 ? diff : b.updatedAt - a.updatedAt;
+    });
+    return arr;
   }
 
   function pickPrimarySession() {
     if (state.sessions.size === 0) return null;
-    if (state.selectedSessionId && state.sessions.has(state.selectedSessionId)) {
-      const sel = state.sessions.get(state.selectedSessionId);
-      if (sel) return sel;
+    const now = Date.now();
+    // Respect explicit user selection while that session is still active
+    if (state.userPinnedSessionId && state.sessions.has(state.userPinnedSessionId)) {
+      const pinned = state.sessions.get(state.userPinnedSessionId);
+      if (isSessionActive(pinned, now)) return pinned;
+      state.userPinnedSessionId = null;
     }
-    let best = null;
-    let bestScore = -1;
-    for (const s of state.sessions.values()) {
-      let score = 0;
-      if (s.phase === "done" && !s.seen) score = 320;
-      else if (s.phase === "working" || s.phase === "thinking") score = 280;
-      else if (s.phase === "error") score = 250;
-      else if (s.phase === "done") score = 100;
-      if (score > bestScore || (score === bestScore && best && s.updatedAt > best.updatedAt)) {
-        best = s;
-        bestScore = score;
+    const active = getActiveSessions(now);
+    if (active.length > 0) {
+      if (state.selectedSessionId) {
+        const sel = active.find((x) => x.id === state.selectedSessionId);
+        if (sel) return sel;
       }
+      return active[0];
     }
-    return best;
+    if (state.selectedSessionId && state.sessions.has(state.selectedSessionId)) {
+      return state.sessions.get(state.selectedSessionId);
+    }
+    let latest = null;
+    for (const s of state.sessions.values()) {
+      if (!latest || s.updatedAt > latest.updatedAt) latest = s;
+    }
+    return latest;
   }
 
   function getVisualState(session, now) {
@@ -794,8 +841,82 @@
     }
   }
 
+  function renderTasksBox(force) {
+    const now = Date.now();
+    const active = getActiveSessions(now);
+    if (active.length < 2) {
+      elTasksBox.classList.add("hidden");
+      state.lastTasksRenderSig = "";
+      return;
+    }
+
+    const primary = pickPrimarySession();
+    let sig = state.config.Language + "|" + (primary ? primary.id : "");
+    for (const s of active) {
+      const tVal =
+        s.phase === "done"
+          ? "+" + formatDuration(now - s.doneAtMs)
+          : formatDuration(s.workStartMs ? now - s.workStartMs : 0);
+      sig += `;${s.id}:${s.phase}:${tVal}:${s.prompt}`;
+    }
+    if (!force && sig === state.lastTasksRenderSig) return;
+    state.lastTasksRenderSig = sig;
+
+    elTasksBox.classList.remove("hidden");
+    elTasksHeader.textContent = t("tasksSection", { n: active.length });
+    elTasksList.innerHTML = "";
+
+    let idx = 1;
+    for (const s of active) {
+      const isSel = primary && primary.id === s.id;
+      const isWork = s.phase === "working" || s.phase === "thinking";
+      const isDone = s.phase === "done";
+      const isAsk = s.phase === "waiting_input";
+      const isErr = s.phase === "error";
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className =
+        "win-item" +
+        (isSel ? " is-selected" : "") +
+        (isWork ? " has-working" : isDone ? " has-done" : isAsk ? " has-ask" : isErr ? " has-err" : "");
+
+      const dot = document.createElement("span");
+      dot.className = "win-dot";
+
+      const title = document.createElement("span");
+      title.className = "win-title";
+      const hostTag = s.host && s.host !== "local" ? `[${s.host}] ` : "";
+      title.textContent = hostTag + (s.currentStep || s.prompt || s.toolDetail || t("sessionFallback", { n: idx }));
+
+      const st = document.createElement("span");
+      st.className = "win-state " + (isDone ? "pill-done" : "pill-work");
+      st.textContent = isDone
+        ? "+" + formatDuration(now - s.doneAtMs)
+        : formatDuration(s.workStartMs ? now - s.workStartMs : 0);
+
+      btn.appendChild(dot);
+      btn.appendChild(title);
+      btn.appendChild(st);
+
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.selectedSessionId = s.id;
+        state.userPinnedSessionId = s.id;
+        renderAll();
+      });
+
+      elTasksList.appendChild(btn);
+      idx++;
+    }
+  }
+
   function renderMultiBadge() {
-    if (state.agyWindows.length > 1) {
+    const activeCount = getActiveSessions(Date.now()).length;
+    if (activeCount >= 2) {
+      elMultiBadge.textContent = t("tasksBadge", { n: activeCount });
+      elMultiBadge.classList.remove("hidden");
+    } else if (state.agyWindows.length > 1) {
       elMultiBadge.textContent = `${state.agyWindows.length}UI`;
       elMultiBadge.classList.remove("hidden");
     } else {
@@ -989,7 +1110,8 @@
     }
 
     updateCharacterVisual(visualState);
-    renderWindowsBox();
+    renderTasksBox(false);
+    renderWindowsBox(false);
     renderMultiBadge();
 
     // Keep hitRect synced when card height changes while expanded

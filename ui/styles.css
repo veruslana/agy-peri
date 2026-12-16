@@ -987,6 +987,12 @@ body[data-theme="light"] .step-bar-wrap {
 .win-item.is-min .win-dot { background: #fbbf24; box-shadow: 0 0 6px rgba(251, 191, 36, 0.7); }
 .win-item.has-working .win-dot { background: #a78bfa; box-shadow: 0 0 7px #a78bfa; animation: dotPulse 1.2s ease-in-out infinite; }
 .win-item.has-done .win-dot { background: #34d399; box-shadow: 0 0 7px #34d399; }
+.win-item.has-ask .win-dot { background: #fbbf24; box-shadow: 0 0 7px #fbbf24; animation: dotPulse 1.0s ease-in-out infinite; }
+.win-item.has-err .win-dot { background: #f87171; box-shadow: 0 0 7px #f87171; }
+.win-item.is-selected {
+  border-color: rgba(var(--glow-rgb), 0.52);
+  background: rgba(var(--glow-rgb), 0.14);
+}
 
 .win-host {
   font-size: 9.5px;
