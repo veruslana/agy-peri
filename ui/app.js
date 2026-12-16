@@ -29,12 +29,16 @@
     agyWindows: [],
     activeSkin: null,
     agyForeground: false,
+    overlayVisible: true,
     sessions: new Map(),
     selectedSessionId: null,
     morphPhase: "collapsed", // collapsed | expanded | collapsing
     settingsOpen: false,
     lastCharAssetKey: "",
+    lastWindowsRenderSig: "",
     spriteAnimTimer: null,
+    spriteAnimFn: null,
+    spriteAnimIntervalMs: 220,
     lastActivityReported: null,
     audioCtx: null
   };
@@ -177,7 +181,7 @@
     elBtnFocusAgyText.textContent = t("btnFocusAgy");
     renderSkinPills();
     renderLangPills();
-    renderWindowsBox();
+    renderWindowsBox(true);
   }
 
   function setSettingsOpen(open) {
@@ -347,12 +351,11 @@
       s.detailKind = "";
     } else if (name === "PreToolUse") {
       if (!s.workStartMs) s.workStartMs = now;
-      s.phase = "working";
+      const tName = ev.toolName || "tool";
+      s.phase = tName === "ask_question" ? "waiting_input" : "working";
       s.doneAtMs = 0;
       s.seen = false;
       s.stepCount += 1;
-      const tName = ev.toolName || "tool";
-      // Don't overwrite the displayed tool action with meta progress tools
       if (tName !== "update_focus" && tName !== "update_steps") {
         s.toolName = tName;
         s.toolDetail = ev.toolDetail || "";
@@ -360,13 +363,16 @@
         if (s.history.length > 4) s.history.pop();
       }
       s.detailKind = "";
+      if (tName === "ask_question" && !state.agyForeground) {
+        playChime("milestone");
+        triggerRippleAndNudge();
+      }
     } else if (name === "PostToolUse") {
       if (ev.error) {
         s.phase = "error";
         s.errorText = String(ev.error);
         s.detailKind = "error";
-      } else if (s.phase === "working") {
-        // Stay visually active & keep the last meaningful stage summary rather than flashing "processing..."
+      } else if (s.phase === "working" || s.phase === "waiting_input") {
         s.phase = "thinking";
         s.detailKind = "";
       }
@@ -501,6 +507,7 @@
   function getVisualState(session, now) {
     if (!session || session.phase === "idle") return "idle";
     if (session.phase === "error") return "error";
+    if (session.phase === "waiting_input") return "wait-warm";
     if (session.phase === "thinking") return "thinking";
     if (session.phase === "working") return "working";
     if (session.phase === "done") {
@@ -570,6 +577,16 @@
     }
   }
 
+  function resumeSpriteAnimationIfVisible() {
+    if (!state.overlayVisible) {
+      stopSpriteAnimation();
+      return;
+    }
+    if (state.spriteAnimFn && !state.spriteAnimTimer) {
+      state.spriteAnimTimer = setInterval(state.spriteAnimFn, state.spriteAnimIntervalMs);
+    }
+  }
+
   function updateCharacterVisual(visualState) {
     const skin = state.activeSkin;
     if (!skin || skin.type !== "character") {
@@ -619,10 +636,14 @@
         strip.style.transform = `translate3d(${-frame * 148}px, 0, 0)`;
         stepIdx = (stepIdx + 1) % pattern.length;
       };
+      state.spriteAnimFn = paintFrame;
+      state.spriteAnimIntervalMs = Math.round(1000 / fps);
       paintFrame();
-      state.spriteAnimTimer = setInterval(paintFrame, Math.round(1000 / fps));
+      resumeSpriteAnimationIfVisible();
       return;
     }
+
+    state.spriteAnimFn = null;
 
     // Standard single image / GIF / SVG / transparent WebM video
     const file = String(entry);
@@ -681,13 +702,34 @@
     }
   }
 
-  function renderWindowsBox() {
+  function renderWindowsBox(force) {
     if (!Array.isArray(state.agyWindows) || state.agyWindows.length <= 1) {
       elWindowsBox.classList.add("hidden");
+      state.lastWindowsRenderSig = "";
       return;
     }
 
     const now = Date.now();
+    // Skip expensive DOM rebuild if visible window chips haven't changed
+    let sig = state.config.Language + "|" + state.agyWindows.length;
+    for (const w of state.agyWindows) {
+      const linked = findBestSessionForWindow(w);
+      const isWorking = linked && (linked.phase === "thinking" || linked.phase === "working" || linked.phase === "waiting_input");
+      const isDone =
+        linked &&
+        linked.phase === "done" &&
+        linked.doneAtMs > 0 &&
+        now - linked.doneAtMs < MAX_WAIT_DISPLAY_MIN * 60000;
+      const tVal = isWorking
+        ? formatDuration(linked.workStartMs ? now - linked.workStartMs : 0)
+        : isDone
+        ? "+" + formatDuration(now - linked.doneAtMs)
+        : "";
+      sig += `;${w.hwnd}:${w.active}:${w.minimized}:${w.title}:${tVal}`;
+    }
+    if (!force && sig === state.lastWindowsRenderSig) return;
+    state.lastWindowsRenderSig = sig;
+
     elWindowsBox.classList.remove("hidden");
     elWindowsHeader.textContent = t("winSection", { n: state.agyWindows.length });
     elWindowsList.innerHTML = "";
@@ -830,11 +872,14 @@
       elActivityText.textContent = t("idleActivity");
       elStepBarWrap.classList.add("hidden");
       elHistoryRow.classList.add("hidden");
-    } else if (s.phase === "thinking" || s.phase === "working" || s.phase === "error") {
+    } else if (s.phase === "thinking" || s.phase === "working" || s.phase === "waiting_input" || s.phase === "error") {
       const elapsed = s.workStartMs ? now - s.workStartMs : 0;
+      const isAsk = s.phase === "waiting_input";
       const badge =
         s.phase === "error"
           ? "ERR"
+          : isAsk
+          ? "ASK"
           : s.stepsTotal > 0
           ? `${s.stepsDone}/${s.stepsTotal}`
           : s.responsePreview
@@ -844,6 +889,8 @@
       const label =
         s.phase === "error"
           ? t("errorLabel")
+          : isAsk
+          ? t("askPill")
           : s.currentStep
           ? `${s.stepsDone}/${s.stepsTotal} ${s.currentStep}`
           : s.toolName
@@ -855,14 +902,19 @@
       elCapsuleLabel.textContent = hostPrefix + label;
       elCapsuleTimer.textContent = formatDuration(elapsed);
       elCapsuleSub.textContent = detail || t("workingSub");
-      elWaveBars.classList.remove("hidden");
-      elQuickReturn.classList.add("hidden");
+      elWaveBars.classList.toggle("hidden", isAsk);
+      elQuickReturn.classList.toggle("hidden", !isAsk);
 
       elCharLabel.textContent = hostPrefix + label;
       elCharTimer.textContent = formatDuration(elapsed);
-      elCharSpeech.classList.add("hidden");
+      if (isAsk) {
+        elCharSpeech.textContent = t("charSpeechAsk");
+        elCharSpeech.classList.remove("hidden");
+      } else {
+        elCharSpeech.classList.add("hidden");
+      }
 
-      elCardStatePill.textContent = hostPrefix + (s.phase === "error" ? t("errorPill") : t("workingPill"));
+      elCardStatePill.textContent = hostPrefix + (s.phase === "error" ? t("errorPill") : isAsk ? t("askPill") : t("workingPill"));
       elTileWork.classList.add("active");
       elTileWait.classList.remove("active");
       elWorkTimerVal.textContent = formatDuration(elapsed);
@@ -1128,6 +1180,8 @@
   elBtnSettings.addEventListener("click", (e) => {
     e.stopPropagation();
     setSettingsOpen(true);
+    // Hot-reload skins/ and locales/ when opening settings so new skin packs appear immediately!
+    postHost({ type: "reloadAssets" });
   });
 
   elBtnBackMain.addEventListener("click", (e) => {
@@ -1231,6 +1285,16 @@
         requestAnimationFrame(() => reportHitRect(state.morphPhase === "expanded"));
       } else if (msg.type === "demo") {
         runDemo(msg.phase);
+      } else if (msg.type === "visibility") {
+        state.overlayVisible = !!msg.visible;
+        if (state.overlayVisible) {
+          renderAll();
+          resumeSpriteAnimationIfVisible();
+        } else {
+          stopSpriteAnimation();
+        }
+      } else if (msg.type === "dragEnded") {
+        isPointerDragging = false;
       } else if (msg.type === "beginCollapse") {
         beginSmoothCollapse();
       } else if (msg.type === "cancelCollapse") {
@@ -1241,5 +1305,24 @@
     });
   }
 
-  setInterval(renderAll, 1000);
+  setInterval(() => {
+    // Pause DOM churn when overlay is hidden; still check milestone chimes quietly
+    if (state.overlayVisible) {
+      renderAll();
+    } else {
+      const now = Date.now();
+      const s = pickPrimarySession();
+      if (s && s.phase === "done" && s.doneAtMs > 0 && !s.seen) {
+        const waitMin = Math.floor((now - s.doneAtMs) / 60000);
+        if (waitMin < MAX_WAIT_DISPLAY_MIN) {
+          for (const m of state.config.Milestones || [5, 10, 20]) {
+            if (waitMin >= m && !s.firedMilestones.has(m)) {
+              s.firedMilestones.add(m);
+              playChime("milestone");
+            }
+          }
+        }
+      }
+    }
+  }, 1000);
 })();

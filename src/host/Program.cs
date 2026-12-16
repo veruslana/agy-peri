@@ -19,8 +19,10 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
+using AgyPeriShared;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
+using Microsoft.Win32;
 using Forms = System.Windows.Forms;
 
 namespace AgyPeri
@@ -35,25 +37,25 @@ namespace AgyPeri
         public string Language { get; set; } // "zh-CN", "en", or any locales/<id>.json
         public bool Muted { get; set; }
         public int[] Milestones { get; set; }
+        public int HttpPort { get; set; }
 
         public PeriConfig()
         {
-            VisibilityMode = "auto";
-            SkinId = "peri-obsidian";
+            VisibilityMode = PeriConstants.DefaultVisibilityMode;
+            SkinId = PeriConstants.DefaultSkinId;
             Language = "";
             Muted = false;
             Milestones = new int[] { 5, 10, 20 };
+            HttpPort = PeriConstants.DefaultHttpPort;
         }
     }
 
     public class PeriWindow : Window
     {
-        private const string MutexName = "Local\\AgyPeriDaemonMutex";
-        private const string PipeName = "AgyPeriEvents";
-
         private readonly string _pluginRoot;
         private readonly string _dataDir;
         private readonly string _configPath;
+        private readonly bool _debugMode;
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
 
         private WebView2CompositionControl _webView;
@@ -73,6 +75,7 @@ namespace AgyPeri
         private Forms.ToolStripMenuItem _demoDoneItem;
         private Forms.ToolStripMenuItem _demoWait5Item;
         private Forms.ToolStripMenuItem _demoErrItem;
+        private Forms.ToolStripMenuItem _startupItem;
         private Forms.ToolStripMenuItem _quitItem;
         private List<Dictionary<string, object>> _locales = new List<Dictionary<string, object>>();
 
@@ -113,12 +116,13 @@ namespace AgyPeri
 
         private CancellationTokenSource _pipeCts = new CancellationTokenSource();
 
-        public PeriWindow(string pluginRoot, bool showImmediately)
+        public PeriWindow(string pluginRoot, bool showImmediately, bool debugMode)
         {
             _pluginRoot = pluginRoot;
-            _dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgyPeri");
+            _debugMode = debugMode;
+            _dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), PeriConstants.DataFolderName);
             if (!Directory.Exists(_dataDir)) Directory.CreateDirectory(_dataDir);
-            _configPath = Path.Combine(_dataDir, "config.json");
+            _configPath = Path.Combine(_dataDir, PeriConstants.ConfigFileName);
             _json.MaxJsonLength = 1024 * 1024 * 4;
 
             _config = LoadConfig();
@@ -130,7 +134,7 @@ namespace AgyPeri
                 _previewForced = true;
             }
 
-            Title = "Peri";
+            Title = PeriConstants.AppName;
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = System.Windows.Media.Brushes.Transparent;
@@ -167,11 +171,10 @@ namespace AgyPeri
         private void PositionWindowInitial()
         {
             Rect workArea = SystemParameters.WorkArea;
-            Rect virt = GetVirtualBounds();
-            if (_config.HasPosition)
+            if (_config.HasPosition && IsSavedPositionOnAnyMonitor(_config.Left, _config.Top))
             {
-                Left = Clamp(_config.Left, virt.Left - CanvasW + 120, virt.Right - 120);
-                Top = Clamp(_config.Top, virt.Top - CanvasH + 80, virt.Bottom - 80);
+                Left = _config.Left;
+                Top = _config.Top;
             }
             else
             {
@@ -181,13 +184,53 @@ namespace AgyPeri
             ComputeAnchorFlags();
         }
 
+        private bool IsSavedPositionOnAnyMonitor(double savedLeft, double savedTop)
+        {
+            try
+            {
+                double dpiX = _cachedDpiX > 0 ? _cachedDpiX : 1.0;
+                double dpiY = _cachedDpiY > 0 ? _cachedDpiY : 1.0;
+                int physCx = (int)Math.Round((savedLeft + _hitRect.X + _hitRect.Width / 2.0) * dpiX);
+                int physCy = (int)Math.Round((savedTop + _hitRect.Y + _hitRect.Height / 2.0) * dpiY);
+                System.Drawing.Point pt = new System.Drawing.Point(physCx, physCy);
+                foreach (Forms.Screen s in Forms.Screen.AllScreens)
+                {
+                    if (s.WorkingArea.Contains(pt)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private void ComputeAnchorFlags()
         {
-            double capCenterX = Left + _hitRect.X + _hitRect.Width / 2.0;
-            double capCenterY = Top + _hitRect.Y + _hitRect.Height / 2.0;
-            Forms.Screen scr = Forms.Screen.FromPoint(new System.Drawing.Point((int)capCenterX, (int)capCenterY));
-            _anchorRight = capCenterX > (scr.WorkingArea.Left + scr.WorkingArea.Width / 2.0);
-            _anchorBottom = capCenterY > (scr.WorkingArea.Top + scr.WorkingArea.Height / 2.0);
+            try
+            {
+                System.Drawing.Point physCenter;
+                PresentationSource ps = PresentationSource.FromVisual(this);
+                if (ps != null && ps.CompositionTarget != null)
+                {
+                    System.Windows.Point scrPt = PointToScreen(new System.Windows.Point(
+                        _hitRect.X + _hitRect.Width / 2.0,
+                        _hitRect.Y + _hitRect.Height / 2.0));
+                    physCenter = new System.Drawing.Point((int)Math.Round(scrPt.X), (int)Math.Round(scrPt.Y));
+                }
+                else
+                {
+                    physCenter = new System.Drawing.Point(
+                        (int)Math.Round(Left + _hitRect.X + _hitRect.Width / 2.0),
+                        (int)Math.Round(Top + _hitRect.Y + _hitRect.Height / 2.0));
+                }
+
+                Forms.Screen scr = Forms.Screen.FromPoint(physCenter);
+                _anchorRight = physCenter.X > (scr.WorkingArea.Left + scr.WorkingArea.Width / 2.0);
+                _anchorBottom = physCenter.Y > (scr.WorkingArea.Top + scr.WorkingArea.Height / 2.0);
+            }
+            catch
+            {
+                _anchorRight = true;
+                _anchorBottom = true;
+            }
         }
 
         private void OnSourceInitialized(object sender, EventArgs e)
@@ -217,16 +260,20 @@ namespace AgyPeri
                 int sx = (short)(lp & 0xFFFF);
                 int sy = (short)((lp >> 16) & 0xFFFF);
 
-                double dpiX = 1.0, dpiY = 1.0;
-                PresentationSource ps = PresentationSource.FromVisual(this);
-                if (ps != null && ps.CompositionTarget != null)
+                double lx;
+                double ly;
+                try
                 {
-                    dpiX = ps.CompositionTarget.TransformToDevice.M11;
-                    dpiY = ps.CompositionTarget.TransformToDevice.M22;
+                    // WPF PointFromScreen handles per-monitor mixed DPI (e.g. 150% + 100%) accurately
+                    System.Windows.Point localPt = PointFromScreen(new System.Windows.Point(sx, sy));
+                    lx = localPt.X;
+                    ly = localPt.Y;
                 }
-
-                double lx = (sx / dpiX) - Left;
-                double ly = (sy / dpiY) - Top;
+                catch
+                {
+                    lx = (sx / _cachedDpiX) - Left;
+                    ly = (sy / _cachedDpiY) - Top;
+                }
 
                 // Small grace halo around the visible capsule/card; all empty canvas pixels pass straight through!
                 double grace = _isExpanded ? 8.0 : 4.0;
@@ -253,20 +300,20 @@ namespace AgyPeri
 
                 CoreWebView2 core = _webView.CoreWebView2;
                 core.Settings.AreDefaultContextMenusEnabled = false;
-                core.Settings.AreDevToolsEnabled = true;
+                core.Settings.AreDevToolsEnabled = _debugMode;
                 core.Settings.IsStatusBarEnabled = false;
                 core.Settings.IsZoomControlEnabled = false;
                 core.Settings.AreBrowserAcceleratorKeysEnabled = false;
 
                 string uiDir = Path.Combine(_pluginRoot, "ui");
                 string skinsDir = Path.Combine(_pluginRoot, "skins");
-                core.SetVirtualHostNameToFolderMapping("ui.peri.local", uiDir, CoreWebView2HostResourceAccessKind.Allow);
-                core.SetVirtualHostNameToFolderMapping("skins.peri.local", skinsDir, CoreWebView2HostResourceAccessKind.Allow);
+                core.SetVirtualHostNameToFolderMapping(PeriConstants.UiHostName, uiDir, CoreWebView2HostResourceAccessKind.Allow);
+                core.SetVirtualHostNameToFolderMapping(PeriConstants.SkinsHostName, skinsDir, CoreWebView2HostResourceAccessKind.Allow);
 
                 _webView.WebMessageReceived += OnWebMessageReceived;
                 core.NavigationCompleted += OnNavigationCompleted;
 
-                core.Navigate("https://ui.peri.local/index.html");
+                core.Navigate(PeriConstants.UiEntryUrl);
             }
             catch (Exception ex)
             {
@@ -551,6 +598,10 @@ namespace AgyPeri
                     DiscoverSkins();
                     UpdateOverlayVisibility(false);
                 }
+                else if (type == "reloadAssets")
+                {
+                    PushInitPayload();
+                }
                 else if (type == "openSkinsFolder")
                 {
                     OpenSkinsFolder();
@@ -734,6 +785,8 @@ namespace AgyPeri
             anchorMsg["anchorRight"] = _anchorRight;
             anchorMsg["anchorBottom"] = _anchorBottom;
             PostToJs(_json.Serialize(anchorMsg));
+            // Always notify JS that dragging ended (guards against mouseup outside WebView2)
+            PostToJs("{\"type\":\"dragEnded\"}");
         }
 
         private void StartFocusMonitor()
@@ -844,7 +897,7 @@ namespace AgyPeri
         private static bool IsAntigravityProcessName(string name)
         {
             if (string.IsNullOrEmpty(name)) return false;
-            return name.IndexOf("Antigravity", StringComparison.OrdinalIgnoreCase) >= 0;
+            return name.IndexOf(PeriConstants.AntigravityProcessToken, StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private void UpdateOverlayVisibility(bool instant)
@@ -871,6 +924,7 @@ namespace AgyPeri
             }
 
             _isOverlayShown = shouldShow;
+            PostToJs(shouldShow ? "{\"type\":\"visibility\",\"visible\":true}" : "{\"type\":\"visibility\",\"visible\":false}");
 
             if (shouldShow)
             {
@@ -931,7 +985,7 @@ namespace AgyPeri
             HashSet<uint> agyPids = new HashSet<uint>();
             try
             {
-                Process[] agyProcs = Process.GetProcessesByName("Antigravity");
+                Process[] agyProcs = Process.GetProcessesByName(PeriConstants.AntigravityProcessToken);
                 foreach (Process ap in agyProcs)
                 {
                     agyPids.Add((uint)ap.Id);
@@ -954,7 +1008,7 @@ namespace AgyPeri
                 {
                     StringBuilder cls = new StringBuilder(128);
                     GetClassName(hWnd, cls, cls.Capacity);
-                    if (!string.Equals(cls.ToString(), "Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase))
+                    if (!string.Equals(cls.ToString(), PeriConstants.AntigravityWindowClass, StringComparison.OrdinalIgnoreCase))
                     {
                         return true;
                     }
@@ -1075,16 +1129,16 @@ namespace AgyPeri
                 {
                     try
                     {
-                        if (IsAntigravityProcessName(p.ProcessName) && p.MainWindowHandle != IntPtr.Zero)
+                        if (target == IntPtr.Zero && IsAntigravityProcessName(p.ProcessName) && p.MainWindowHandle != IntPtr.Zero)
                         {
                             target = p.MainWindowHandle;
-                            if (!string.IsNullOrEmpty(p.MainWindowTitle))
-                            {
-                                break;
-                            }
                         }
                     }
                     catch { }
+                    finally
+                    {
+                        p.Dispose();
+                    }
                 }
             }
 
@@ -1098,15 +1152,17 @@ namespace AgyPeri
                     GetWindowThreadProcessId(hWnd, out pid);
                     try
                     {
-                        Process p = Process.GetProcessById((int)pid);
-                        if (IsAntigravityProcessName(p.ProcessName))
+                        using (Process p = Process.GetProcessById((int)pid))
                         {
-                            StringBuilder sb = new StringBuilder(256);
-                            GetWindowText(hWnd, sb, sb.Capacity);
-                            if (sb.Length > 0)
+                            if (IsAntigravityProcessName(p.ProcessName))
                             {
-                                target = hWnd;
-                                return false;
+                                StringBuilder sb = new StringBuilder(256);
+                                GetWindowText(hWnd, sb, sb.Capacity);
+                                if (sb.Length > 0)
+                                {
+                                    target = hWnd;
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -1145,11 +1201,15 @@ namespace AgyPeri
 
         private void StartLoopbackHttpServer()
         {
+            int port = (_config.HttpPort > 1024 && _config.HttpPort <= 65535)
+                ? _config.HttpPort
+                : PeriConstants.DefaultHttpPort;
+
             Task.Run(delegate
             {
                 try
                 {
-                    _loopbackListener = new TcpListener(IPAddress.Loopback, 47891);
+                    _loopbackListener = new TcpListener(IPAddress.Loopback, port);
                     _loopbackListener.Start();
                     while (!_pipeCts.IsCancellationRequested)
                     {
@@ -1157,9 +1217,12 @@ namespace AgyPeri
                         Task.Run(delegate { HandleLoopbackHttpClient(client); });
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Port busy or closed on shutdown — Named Pipe still handles all local events
+                    if (!_pipeCts.IsCancellationRequested)
+                    {
+                        LogError(string.Format("Loopback HTTP bridge on 127.0.0.1:{0} unavailable (local Named Pipe still active): {1}", port, ex.Message));
+                    }
                 }
             });
         }
@@ -1229,7 +1292,7 @@ namespace AgyPeri
                     try
                     {
                         using (NamedPipeServerStream server = new NamedPipeServerStream(
-                            PipeName,
+                            PeriConstants.PipeName,
                             PipeDirection.In,
                             NamedPipeServerStream.MaxAllowedServerInstances,
                             PipeTransmissionMode.Byte,
@@ -1250,9 +1313,13 @@ namespace AgyPeri
                             }
                         }
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        Thread.Sleep(80);
+                        if (!_pipeCts.IsCancellationRequested)
+                        {
+                            LogError("Pipe server error: " + ex.Message);
+                        }
+                        Thread.Sleep(120);
                     }
                 }
             });
@@ -1262,10 +1329,14 @@ namespace AgyPeri
         {
             try
             {
-                string path = Path.Combine(_dataDir, "pending_events.jsonl");
+                string path = Path.Combine(_dataDir, PeriConstants.PendingEventsFileName);
                 if (!File.Exists(path)) return;
-                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
-                File.Delete(path);
+                // Atomic rename before reading eliminates race with concurrent hook appends
+                string drainingPath = path + ".draining";
+                if (File.Exists(drainingPath)) File.Delete(drainingPath);
+                File.Move(path, drainingPath);
+                string[] lines = File.ReadAllLines(drainingPath, Encoding.UTF8);
+                File.Delete(drainingPath);
                 foreach (string line in lines)
                 {
                     string trimmed = line.Trim();
@@ -1275,8 +1346,9 @@ namespace AgyPeri
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                LogError("DrainPendingEventsFile error: " + ex.Message);
             }
         }
 
@@ -1314,7 +1386,11 @@ namespace AgyPeri
                         }
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    LogError("Malformed incoming hook JSON: " + ex.Message);
+                    return;
+                }
 
                 _hasActivity = true;
                 _forceHidden = false;
@@ -1453,6 +1529,16 @@ namespace AgyPeri
 
             menu.Items.Add(new Forms.ToolStripSeparator());
 
+            _startupItem = new Forms.ToolStripMenuItem();
+            _startupItem.Checked = IsLaunchAtStartupEnabled();
+            _startupItem.Click += delegate
+            {
+                bool next = !IsLaunchAtStartupEnabled();
+                SetLaunchAtStartup(next);
+                _startupItem.Checked = IsLaunchAtStartupEnabled();
+            };
+            menu.Items.Add(_startupItem);
+
             _quitItem = new Forms.ToolStripMenuItem();
             _quitItem.Click += delegate
             {
@@ -1501,6 +1587,11 @@ namespace AgyPeri
                 _demoDoneItem.Text = T("trayDemoDone", "Just Finished");
                 _demoWait5Item.Text = T("trayDemoWait5", "Waiting 5m");
                 _demoErrItem.Text = T("trayDemoError", "Tool Error");
+                if (_startupItem != null)
+                {
+                    _startupItem.Text = T("trayStartup", "Launch at Windows Startup");
+                    _startupItem.Checked = IsLaunchAtStartupEnabled();
+                }
                 _quitItem.Text = T("trayQuit", "Quit Peri");
 
                 _langMenu.DropDownItems.Clear();
@@ -1578,6 +1669,47 @@ namespace AgyPeri
             return icon;
         }
 
+        private bool IsLaunchAtStartupEnabled()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(PeriConstants.StartupRegistryRunKey, false))
+                {
+                    if (key == null) return false;
+                    object val = key.GetValue(PeriConstants.StartupRegistryValueName);
+                    return val != null && !string.IsNullOrEmpty(val.ToString());
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void SetLaunchAtStartup(bool enable)
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(PeriConstants.StartupRegistryRunKey, true))
+                {
+                    if (key == null) return;
+                    if (enable)
+                    {
+                        string exePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, PeriConstants.HostExeName);
+                        key.SetValue(PeriConstants.StartupRegistryValueName, "\"" + exePath + "\"");
+                    }
+                    else
+                    {
+                        key.DeleteValue(PeriConstants.StartupRegistryValueName, false);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError("SetLaunchAtStartup error: " + ex.Message);
+            }
+        }
+
         private PeriConfig LoadConfig()
         {
             try
@@ -1588,14 +1720,18 @@ namespace AgyPeri
                     PeriConfig cfg = _json.Deserialize<PeriConfig>(txt);
                     if (cfg != null)
                     {
-                        if (string.IsNullOrEmpty(cfg.VisibilityMode)) cfg.VisibilityMode = "auto";
-                        if (string.IsNullOrEmpty(cfg.SkinId)) cfg.SkinId = "peri-obsidian";
+                        if (string.IsNullOrEmpty(cfg.VisibilityMode)) cfg.VisibilityMode = PeriConstants.DefaultVisibilityMode;
+                        if (string.IsNullOrEmpty(cfg.SkinId)) cfg.SkinId = PeriConstants.DefaultSkinId;
                         if (cfg.Milestones == null || cfg.Milestones.Length == 0) cfg.Milestones = new int[] { 5, 10, 20 };
+                        if (cfg.HttpPort <= 1024 || cfg.HttpPort > 65535) cfg.HttpPort = PeriConstants.DefaultHttpPort;
                         return cfg;
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogError("LoadConfig error: " + ex.Message);
+            }
             return new PeriConfig();
         }
 
@@ -1603,17 +1739,37 @@ namespace AgyPeri
         {
             try
             {
-                File.WriteAllText(_configPath, _json.Serialize(_config), Encoding.UTF8);
+                string tmp = _configPath + ".tmp";
+                File.WriteAllText(tmp, _json.Serialize(_config), new UTF8Encoding(false));
+                if (File.Exists(_configPath))
+                {
+                    File.Replace(tmp, _configPath, null);
+                }
+                else
+                {
+                    File.Move(tmp, _configPath);
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogError("SaveConfig error: " + ex.Message);
+            }
         }
 
         private void LogError(string msg)
         {
             try
             {
-                string logPath = Path.Combine(_dataDir, "peri.log");
-                File.AppendAllText(logPath, DateTime.Now.ToString("s") + " " + msg + Environment.NewLine, Encoding.UTF8);
+                string logPath = Path.Combine(_dataDir, PeriConstants.LogFileName);
+                if (File.Exists(logPath))
+                {
+                    FileInfo fi = new FileInfo(logPath);
+                    if (fi.Length > PeriConstants.MaxLogBytes)
+                    {
+                        File.WriteAllText(logPath, "", new UTF8Encoding(false));
+                    }
+                }
+                File.AppendAllText(logPath, DateTime.Now.ToString("s") + " [host] " + msg + Environment.NewLine, new UTF8Encoding(false));
             }
             catch { }
         }
@@ -1723,12 +1879,11 @@ namespace AgyPeri
 
     internal static class Program
     {
-        private const string MutexName = "Local\\AgyPeriDaemonMutex";
-
         [STAThread]
         private static void Main(string[] args)
         {
             bool showNow = false;
+            bool debugMode = false;
             if (args != null)
             {
                 foreach (string a in args)
@@ -1738,18 +1893,22 @@ namespace AgyPeri
                     {
                         showNow = true;
                     }
+                    else if (string.Equals(a, "--debug", StringComparison.OrdinalIgnoreCase))
+                    {
+                        debugMode = true;
+                    }
                 }
             }
 
             bool createdNew;
-            using (Mutex mutex = new Mutex(true, MutexName, out createdNew))
+            using (Mutex mutex = new Mutex(true, PeriConstants.MutexName, out createdNew))
             {
                 if (!createdNew)
                 {
                     // Signal existing instance to surface immediately
                     try
                     {
-                        using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", "AgyPeriEvents", PipeDirection.Out))
+                        using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PeriConstants.PipeName, PipeDirection.Out))
                         {
                             pipe.Connect(300);
                             byte[] bytes = Encoding.UTF8.GetBytes("{\"_cmd\":\"show\"}\n");
@@ -1770,7 +1929,7 @@ namespace AgyPeri
 
                 Application app = new Application();
                 app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-                PeriWindow win = new PeriWindow(pluginRoot, showNow);
+                PeriWindow win = new PeriWindow(pluginRoot, showNow, debugMode);
                 app.Run(win);
             }
         }

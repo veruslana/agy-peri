@@ -20,6 +20,10 @@ jobs:
         shell: pwsh
         run: .\build.ps1
 
+      - name: Run automated tests
+        shell: pwsh
+        run: .\test.ps1
+
       - name: Stage release bundle
         shell: pwsh
         run: |

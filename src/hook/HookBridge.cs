@@ -8,14 +8,12 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
+using AgyPeriShared;
 
 namespace AgyPeriHook
 {
     internal static class Program
     {
-        private const string MutexName = "Local\\AgyPeriDaemonMutex";
-        private const string PipeName = "AgyPeriEvents";
-
         private static int Main(string[] args)
         {
             string rawInput = "";
@@ -43,8 +41,9 @@ namespace AgyPeriHook
                     {
                         payload = serializer.Deserialize<Dictionary<string, object>>(rawInput);
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        LogHookError("JSON parse failed: " + ex.Message);
                         payload = null;
                     }
                 }
@@ -57,23 +56,45 @@ namespace AgyPeriHook
                 Dictionary<string, object> compact = BuildCompactEvent(payload, hookEventName, serializer);
                 string compactJson = serializer.Serialize(compact);
 
-                bool daemonRunning = IsDaemonRunning();
-                if (!daemonRunning)
+                // Dry-run mode for automated testing: emit compact event JSON to stderr without IPC/spawning
+                bool isDryRun = false;
+                if (args != null)
                 {
-                    WritePendingEvent(compactJson);
-                    TryStartDaemon();
+                    foreach (string a in args)
+                    {
+                        if (string.Equals(a, "--dry-run", StringComparison.OrdinalIgnoreCase))
+                        {
+                            isDryRun = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (isDryRun)
+                {
+                    Console.Error.Write(compactJson);
                 }
                 else
                 {
-                    if (!TrySendPipe(compactJson))
+                    bool daemonRunning = IsDaemonRunning();
+                    if (!daemonRunning)
                     {
                         WritePendingEvent(compactJson);
+                        TryStartDaemon();
+                    }
+                    else
+                    {
+                        if (!TrySendPipe(compactJson))
+                        {
+                            WritePendingEvent(compactJson);
+                        }
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // Fail open silently so Antigravity is never delayed or blocked
+                LogHookError("Unhandled hook error: " + ex.Message);
             }
 
             if (string.Equals(hookEventName, "Stop", StringComparison.OrdinalIgnoreCase))
@@ -117,8 +138,7 @@ namespace AgyPeriHook
 
             if (src.ContainsKey("lastUserInput") && src["lastUserInput"] != null)
             {
-                string input = CleanSingleLine(src["lastUserInput"].ToString(), 120);
-                ev["lastUserInput"] = input;
+                ev["lastUserInput"] = CleanSingleLine(src["lastUserInput"].ToString(), 120);
             }
 
             if (src.ContainsKey("toolCall") && src["toolCall"] is Dictionary<string, object>)
@@ -128,7 +148,6 @@ namespace AgyPeriHook
                 ev["toolName"] = toolName;
                 ev["toolDetail"] = ExtractToolDetail(toolName, tc);
 
-                // Extract structured progress from update_focus / update_steps
                 if (tc.ContainsKey("args") && tc["args"] is Dictionary<string, object>)
                 {
                     Dictionary<string, object> args = (Dictionary<string, object>)tc["args"];
@@ -162,7 +181,6 @@ namespace AgyPeriHook
                 }
             }
 
-            // Read latest real stage/final assistant response snippet from transcript tail (< 1ms)
             if ((eventName == "Stop" || eventName == "PreInvocation" || eventName == "PostToolUse") &&
                 src.ContainsKey("transcriptPath") && src["transcriptPath"] != null)
             {
@@ -203,7 +221,6 @@ namespace AgyPeriHook
                 string tailText = Encoding.UTF8.GetString(tailBytes);
                 string[] lines = tailText.Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
 
-                // Walk backward until we hit USER_INPUT (don't leak previous turns' replies into a brand-new turn)
                 for (int i = lines.Length - 1; i >= 0; i--)
                 {
                     string line = lines[i].Trim();
@@ -241,7 +258,6 @@ namespace AgyPeriHook
         private static string CleanMarkdownSnippet(string raw, int maxLen)
         {
             if (string.IsNullOrEmpty(raw)) return "";
-            // Strip markdown links [text](url) -> text, code fences, headings, bold/italic markers
             string s = Regex.Replace(raw, @"```[\s\S]*?```", " ");
             s = Regex.Replace(s, @"\[([^\]]+)\]\([^\)]+\)", "$1");
             s = Regex.Replace(s, @"[#>*`~_]+", " ");
@@ -308,7 +324,7 @@ namespace AgyPeriHook
             Mutex existing = null;
             try
             {
-                if (Mutex.TryOpenExisting(MutexName, out existing))
+                if (Mutex.TryOpenExisting(PeriConstants.MutexName, out existing))
                 {
                     return true;
                 }
@@ -325,9 +341,9 @@ namespace AgyPeriHook
         {
             try
             {
-                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.Out))
+                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PeriConstants.PipeName, PipeDirection.Out))
                 {
-                    pipe.Connect(120);
+                    pipe.Connect(PeriConstants.PipeConnectTimeoutMs);
                     byte[] bytes = Encoding.UTF8.GetBytes(json + "\n");
                     pipe.Write(bytes, 0, bytes.Length);
                     pipe.Flush();
@@ -345,7 +361,7 @@ namespace AgyPeriHook
             string pluginData = Environment.GetEnvironmentVariable("PLUGIN_DATA");
             string dir = !string.IsNullOrEmpty(pluginData)
                 ? pluginData
-                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgyPeri");
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), PeriConstants.DataFolderName);
             if (!Directory.Exists(dir))
             {
                 Directory.CreateDirectory(dir);
@@ -357,8 +373,36 @@ namespace AgyPeriHook
         {
             try
             {
-                string path = Path.Combine(GetDataDir(), "pending_events.jsonl");
-                File.AppendAllText(path, json + Environment.NewLine, Encoding.UTF8);
+                string path = Path.Combine(GetDataDir(), PeriConstants.PendingEventsFileName);
+                // Enforce 256 KB cap so unattended hook writes never grow unbounded
+                if (File.Exists(path))
+                {
+                    FileInfo fi = new FileInfo(path);
+                    if (fi.Length > PeriConstants.MaxPendingBytes)
+                    {
+                        File.WriteAllText(path, json + Environment.NewLine, new UTF8Encoding(false));
+                        return;
+                    }
+                }
+                File.AppendAllText(path, json + Environment.NewLine, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private static void LogHookError(string msg)
+        {
+            try
+            {
+                string logPath = Path.Combine(GetDataDir(), PeriConstants.LogFileName);
+                if (File.Exists(logPath))
+                {
+                    FileInfo fi = new FileInfo(logPath);
+                    if (fi.Length > PeriConstants.MaxLogBytes)
+                    {
+                        File.WriteAllText(logPath, "", new UTF8Encoding(false));
+                    }
+                }
+                File.AppendAllText(logPath, DateTime.Now.ToString("s") + " [hook] " + msg + Environment.NewLine, new UTF8Encoding(false));
             }
             catch { }
         }
@@ -368,7 +412,7 @@ namespace AgyPeriHook
             try
             {
                 string exeDir = AppDomain.CurrentDomain.BaseDirectory;
-                string hostExe = Path.Combine(exeDir, "agy-peri.exe");
+                string hostExe = Path.Combine(exeDir, PeriConstants.HostExeName);
                 if (!File.Exists(hostExe)) return;
 
                 ProcessStartInfo psi = new ProcessStartInfo();
@@ -378,7 +422,10 @@ namespace AgyPeriHook
                 psi.CreateNoWindow = true;
                 Process.Start(psi);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogHookError("Failed to start daemon: " + ex.Message);
+            }
         }
     }
 }

@@ -54,6 +54,8 @@ if (-not ((Test-Path $coreDll) -and (Test-Path $wpfDll) -and (Test-Path $loader)
 Get-Process -Name "agy-peri" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 180
 
+$sharedCs = "$root\src\shared\PeriConstants.cs"
+
 # 4. Compile hook bridge (console exe for stdin/stdout hook contract)
 Write-Host "[Peri] Compiling bin\agy-peri-hook.exe..." -ForegroundColor Cyan
 $hookArgs = @(
@@ -67,6 +69,7 @@ $hookArgs = @(
   "/r:System.dll",
   "/r:System.Core.dll",
   "/r:System.Web.Extensions.dll",
+  $sharedCs,
   "$root\src\hook\HookBridge.cs"
 )
 & $csc @hookArgs
@@ -94,6 +97,7 @@ $hostArgs = @(
   "/r:$wpfRefDir\WindowsBase.dll",
   "/r:$coreDll",
   "/r:$wpfDll",
+  $sharedCs,
   "$root\src\host\Program.cs"
 )
 & $csc @hostArgs
