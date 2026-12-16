@@ -13,7 +13,13 @@
 </p>
 
 <p align="center">
-  <img src="assets/peri-demo.gif" alt="Peri Preview" width="840" />
+  <sub><strong>极简胶囊形态</strong>（默认提供深色 Obsidian / 浅色 Aurora，纯极简风格）</sub><br/>
+  <img src="assets/capsule-demo.gif" alt="Peri Capsule Preview" width="840" />
+</p>
+
+<p align="center">
+  <sub><strong>动态角色形态</strong>（可选切换，内置 4 态动画角色 Peri，支持自由替换任意皮肤）</sub><br/>
+  <img src="assets/peri-demo.gif" alt="Peri Character Preview" width="840" />
 </p>
 
 ---

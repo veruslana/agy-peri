@@ -13,7 +13,13 @@
 </p>
 
 <p align="center">
-  <img src="assets/peri-demo.gif" alt="Peri Preview" width="840" />
+  <sub><strong>Minimal Capsule Mode</strong> (Obsidian Dark &amp; Aurora Light — clean, distraction-free floating pill)</sub><br/>
+  <img src="assets/capsule-demo.gif" alt="Peri Capsule Preview" width="840" />
+</p>
+
+<p align="center">
+  <sub><strong>Animated Character Mode</strong> (Optional — built-in 4-state Peri companion, or drop in your own skin)</sub><br/>
+  <img src="assets/peri-demo.gif" alt="Peri Character Preview" width="840" />
 </p>
 
 ---
