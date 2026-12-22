@@ -4,29 +4,195 @@
 #   Host my-server
 #     RemoteForward 47891 127.0.0.1:47891
 
-PERI_HOST_TAG="${PERI_HOST_TAG:-$(hostname -s 2>/dev/null || hostname)}"
-PERI_ENDPOINT="${PERI_ENDPOINT:-http://127.0.0.1:47891/event}"
-
-PAYLOAD="$(cat)"
-
-# Inject "host":"<hostname>" into the JSON payload safely without jq/python dependency
-if printf '%s' "$PAYLOAD" | grep -q '^{'; then
-  FORWARD="{\"host\":\"${PERI_HOST_TAG}\",${PAYLOAD#\{}"
-else
-  FORWARD="{\"host\":\"${PERI_HOST_TAG}\"}"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [ -f "$SCRIPT_DIR/../config.env" ]; then
+  # shellcheck disable=SC1091
+  . "$SCRIPT_DIR/../config.env"
 fi
 
-# Fire-and-forget with ultra-short timeout so Antigravity is never delayed
-curl -sS -m 0.4 -X POST "$PERI_ENDPOINT" \
-  -H "Content-Type: application/json" \
-  --data-binary "$FORWARD" >/dev/null 2>&1 || true
+PERI_HOST_TAG="${PERI_HOST_TAG:-$(hostname -s 2>/dev/null || hostname)}"
+PERI_PORT="${PERI_PORT:-47891}"
+PERI_ENDPOINT="${PERI_ENDPOINT:-http://127.0.0.1:${PERI_PORT}/event}"
+
+DRY_RUN=0
+for arg in "$@"; do
+  if [ "$arg" = "--dry-run" ]; then
+    DRY_RUN=1
+  fi
+done
+
+PAYLOAD="$(cat)"
+EVENT_NAME=""
+FORWARD=""
+
+if command -v python3 >/dev/null 2>&1; then
+  PY_OUT="$(PERI_HOST_TAG="$PERI_HOST_TAG" python3 - <<'PY' "$PAYLOAD" 2>/dev/null
+import json, os, re, sys, time
+
+raw = sys.argv[1] if len(sys.argv) > 1 else ""
+host = os.environ.get("PERI_HOST_TAG", "remote").strip() or "remote"
+
+def clean_single(text, max_len):
+    if not text:
+        return ""
+    s = re.sub(r"\s+", " ", str(text)).strip()
+    if len(s) > max_len:
+        s = s[: max_len - 1].rstrip() + "\u2026"
+    return s
+
+def clean_md(text, max_len):
+    if not text:
+        return ""
+    s = re.sub(r"```[\s\S]*?```", " ", str(text))
+    s = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", s)
+    s = re.sub(r"[#>*`~_]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > max_len:
+        s = s[: max_len - 1].rstrip() + "\u2026"
+    return s
+
+def read_snippet(tpath):
+    try:
+        if not tpath or not os.path.isfile(tpath):
+            return ""
+        size = os.path.getsize(tpath)
+        to_read = min(size, 48 * 1024)
+        if to_read <= 0:
+            return ""
+        with open(tpath, "rb") as f:
+            f.seek(size - to_read)
+            tail = f.read(to_read).decode("utf-8", errors="ignore")
+        for line in reversed(tail.splitlines()):
+            line = line.strip()
+            if not (line.startswith("{") and line.endswith("}")):
+                continue
+            if '"USER_INPUT"' in line:
+                break
+            if '"PLANNER_RESPONSE"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+                content = obj.get("content")
+                if content:
+                    cleaned = clean_md(content, 115)
+                    if len(cleaned) >= 4:
+                        return cleaned
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return ""
+
+try:
+    src = json.loads(raw) if raw.strip() else {}
+    if not isinstance(src, dict):
+        src = {}
+except Exception:
+    src = {}
+
+event_name = str(src.get("hookEventName") or "")
+ev = {
+    "ts": int(time.time() * 1000),
+    "host": host,
+    "hookEventName": event_name or "Unknown",
+}
+
+for k in ("conversationId", "modelName", "invocationNum", "stepIdx", "terminationReason", "fullyIdle", "error", "cwd"):
+    if k in src and src[k] is not None:
+        ev[k] = src[k]
+
+if src.get("lastUserInput"):
+    ev["lastUserInput"] = clean_single(src["lastUserInput"], 120)
+
+tc = src.get("toolCall")
+if isinstance(tc, dict):
+    tname = str(tc.get("name") or "")
+    ev["toolName"] = tname
+    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+    detail = ""
+    for k in ("focus", "toolSummary", "Path", "CommandLine", "query", "Description", "Role", "Action"):
+        v = args.get(k)
+        if v is not None:
+            val = clean_single(v, 68)
+            if not val:
+                continue
+            if k == "Path":
+                val = os.path.basename(val.replace("\\", "/")) or val
+            detail = val
+            break
+    ev["toolDetail"] = detail
+
+    if tname == "update_focus" and args.get("focus"):
+        ev["focusText"] = clean_single(args["focus"], 90)
+    elif tname == "update_steps" and isinstance(args.get("steps"), list):
+        total = 0
+        done = 0
+        current = ""
+        for item in args["steps"]:
+            if not isinstance(item, dict):
+                continue
+            total += 1
+            st = str(item.get("status") or "")
+            title = str(item.get("title") or "")
+            if st in ("done", "skipped"):
+                done += 1
+            elif st == "in_progress" and not current:
+                current = clean_single(title, 64)
+        if total > 0:
+            ev["stepsTotal"] = total
+            ev["stepsDone"] = done
+            if current:
+                ev["currentStep"] = current
+
+if event_name in ("Stop", "PreInvocation", "PostToolUse") and src.get("transcriptPath"):
+    snippet = read_snippet(str(src["transcriptPath"]))
+    if snippet:
+        ev["responsePreview"] = snippet
+
+print(event_name)
+print(json.dumps(ev, ensure_ascii=False, separators=(",", ":")))
+PY
+)"
+  if [ -n "$PY_OUT" ]; then
+    EVENT_NAME="$(printf '%s\n' "$PY_OUT" | sed -n '1p')"
+    FORWARD="$(printf '%s\n' "$PY_OUT" | sed -n '2p')"
+  fi
+fi
+
+# Fallback when python3 is unavailable: inject "host" into raw JSON safely
+if [ -z "$FORWARD" ]; then
+  SAFE_HOST="$(printf '%s' "$PERI_HOST_TAG" | tr -d '\r\n"' )"
+  if printf '%s' "$PAYLOAD" | grep -q '^{'; then
+    FORWARD="{\"host\":\"${SAFE_HOST}\",${PAYLOAD#\{}"
+  else
+    FORWARD="{\"host\":\"${SAFE_HOST}\"}"
+  fi
+  case "$PAYLOAD" in
+    *'"hookEventName":"Stop"'*|*'"hookEventName": "Stop"'*)
+      EVENT_NAME="Stop"
+      ;;
+    *'"hookEventName":"PreToolUse"'*|*'"hookEventName": "PreToolUse"'*)
+      EVENT_NAME="PreToolUse"
+      ;;
+  esac
+fi
+
+if [ "$DRY_RUN" = "1" ]; then
+  printf '%s' "$FORWARD" >&2
+else
+  # Disable Expect: 100-continue and use short timeout so Antigravity is never delayed
+  curl -sS -m 0.5 -X POST "$PERI_ENDPOINT" \
+    -H "Content-Type: application/json" \
+    -H "Expect:" \
+    --data-binary "$FORWARD" >/dev/null 2>&1 || true
+fi
 
 # Emit strictly valid protojson hook response
-case "$PAYLOAD" in
-  *'"hookEventName":"Stop"'*|*'"hookEventName": "Stop"'*)
+case "$EVENT_NAME" in
+  Stop)
     printf '{"decision":"stop"}'
     ;;
-  *'"hookEventName":"PreToolUse"'*|*'"hookEventName": "PreToolUse"'*)
+  PreToolUse)
     printf '{"decision":"allow"}'
     ;;
   *)

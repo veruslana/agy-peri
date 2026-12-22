@@ -107,6 +107,83 @@ try {
 $r4 = Invoke-HookDryRun '{not valid json'
 Assert-True "Malformed JSON fails open with exit 0" ($r4.ExitCode -eq 0 -and $r4.Stdout -eq "{}")
 
+Write-Host "[Peri Tests] Running remote SSH forwarder checks..." -ForegroundColor Cyan
+
+# 6. Remote shell scripts must strictly use LF line endings (no CRLF)
+foreach ($sf in @("remote\peri-remote-hook.sh", "remote\install-remote.sh", "remote\uninstall-remote.sh")) {
+  $fullSh = Join-Path $root $sf
+  $bytes = [System.IO.File]::ReadAllBytes($fullSh)
+  $hasCr = $bytes -contains [byte]13
+  Assert-True "LF-only line endings: $sf" (-not $hasCr)
+}
+
+# 7. Run peri-remote-hook.sh --dry-run end-to-end when POSIX sh is available (Git Bash / WSL / CI)
+$shCandidates = @(
+  (Get-Command "sh.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+  "C:\Program Files\Git\bin\sh.exe",
+  "C:\Program Files\Git\usr\bin\sh.exe"
+) | Where-Object { $_ -and (Test-Path $_) }
+$shExe = $shCandidates | Select-Object -First 1
+
+if ($shExe) {
+  function Invoke-RemoteHookDryRun([string]$jsonPayload, [string]$hostTag = "remote-box") {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $shExe
+    $scriptPosix = (Join-Path $root "remote\peri-remote-hook.sh").Replace('\', '/')
+    $psi.Arguments = "`"$scriptPosix`" --dry-run"
+    $psi.EnvironmentVariables["PERI_HOST_TAG"] = $hostTag
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $inBytes = [System.Text.Encoding]::UTF8.GetBytes($jsonPayload)
+    $p.StandardInput.BaseStream.Write($inBytes, 0, $inBytes.Length)
+    $p.StandardInput.BaseStream.Flush()
+    $p.StandardInput.Close()
+
+    $stdout = $p.StandardOutput.ReadToEnd()
+    $stderr = $p.StandardError.ReadToEnd()
+    $p.WaitForExit()
+    return @{ ExitCode = $p.ExitCode; Stdout = $stdout; Stderr = $stderr }
+  }
+
+  $rr1 = Invoke-RemoteHookDryRun '{"hookEventName":"PreInvocation","conversationId":"r1","invocationNum":0,"lastUserInput":"远端中文测试"}' "gpu-node"
+  Assert-True "Remote PreInvocation exits 0 & returns {}" ($rr1.ExitCode -eq 0 -and $rr1.Stdout -eq "{}")
+  $rev1 = $rr1.Stderr | ConvertFrom-Json
+  Assert-True "Remote injects host tag" ($rev1.host -eq "gpu-node") "got '$($rev1.host)'"
+  Assert-True "Remote preserves UTF-8 Chinese" ($rev1.lastUserInput -eq "远端中文测试") "got '$($rev1.lastUserInput)'"
+
+  $rr2 = Invoke-RemoteHookDryRun '{"hookEventName":"PreToolUse","conversationId":"r1","toolCall":{"name":"update_steps","args":{"steps":[{"title":"Compile","status":"done"},{"title":"Run eval","status":"in_progress"}]}}}' "gpu-node"
+  Assert-True "Remote PreToolUse returns allow" ($rr2.ExitCode -eq 0 -and $rr2.Stdout -eq '{"decision":"allow"}')
+  $rev2 = $rr2.Stderr | ConvertFrom-Json
+  Assert-True "Remote parses update_steps" ($rev2.toolName -eq "update_steps" -and $rev2.stepsDone -eq 1 -and $rev2.stepsTotal -eq 2 -and $rev2.currentStep -eq "Run eval") "got '$($rr2.Stderr)'"
+
+  $tmpRemoteTranscript = Join-Path $env:TEMP ("peri_remote_test_" + [Guid]::NewGuid().ToString("N") + ".jsonl")
+  [System.IO.File]::WriteAllLines($tmpRemoteTranscript, @(
+    '{"type":"USER_INPUT","content":"hi"}',
+    '{"type":"PLANNER_RESPONSE","content":"**远端训练完成**，结果写入 `metrics.json`。"}'
+  ), (New-Object System.Text.UTF8Encoding($false)))
+  try {
+    $escapedRPath = $tmpRemoteTranscript.Replace('\', '\\')
+    $rr3 = Invoke-RemoteHookDryRun ('{"hookEventName":"Stop","conversationId":"r1","transcriptPath":"' + $escapedRPath + '"}') "gpu-node"
+    Assert-True "Remote Stop returns stop" ($rr3.ExitCode -eq 0 -and $rr3.Stdout -eq '{"decision":"stop"}')
+    $rev3 = $rr3.Stderr | ConvertFrom-Json
+    Assert-True "Remote Stop extracts responsePreview" ($rev3.responsePreview -match "远端训练完成") "got '$($rr3.Stderr)'"
+  } finally {
+    Remove-Item $tmpRemoteTranscript -Force -ErrorAction SilentlyContinue
+  }
+
+  $rr4 = Invoke-RemoteHookDryRun '{bad json' "gpu-node"
+  Assert-True "Remote malformed JSON fails open" ($rr4.ExitCode -eq 0 -and $rr4.Stdout -eq "{}")
+} else {
+  Write-Host "  [SKIP] POSIX sh not found on PATH; skipping remote shell execution test." -ForegroundColor Yellow
+}
+
 Write-Host ""
 Write-Host "[Peri Tests] Passed: $passed, Failed: $failed" -ForegroundColor $(if ($failed -eq 0) { "Green" } else { "Red" })
 if ($failed -gt 0) { exit 1 }

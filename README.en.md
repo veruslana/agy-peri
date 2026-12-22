@@ -125,16 +125,21 @@ Ships with `zh-CN` and `en` (auto-detected from OS language). Copy `locales/en.j
 
 ## Remote SSH Forwarding (Optional)
 
-Peri detects and switches local SSH Antigravity windows out of the box. To also forward live progress from a remote Linux server:
+Whether a remote session runs in its own SSH window or inside the main Antigravity window, you can forward live remote progress, steps, and completion alerts back to your local Peri over SSH `RemoteForward`:
 
 1. Add a loopback forward in your local `~/.ssh/config`:
    ```sshconfig
    Host my-server
      RemoteForward 47891 127.0.0.1:47891
    ```
-2. Copy `remote/` to the server and run:
+2. Copy `remote/` to the server and run (automatically checks connectivity; pass an optional second argument for a custom port):
    ```sh
    sh install-remote.sh my-server
+   ```
+3. Verify the tunnel or uninstall at any time:
+   ```sh
+   curl -s http://127.0.0.1:47891/health
+   sh uninstall-remote.sh
    ```
 
 ---

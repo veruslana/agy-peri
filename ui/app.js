@@ -309,8 +309,81 @@
     return s;
   }
 
-  function handleHookEvent(ev) {
-    if (!ev) return;
+  function cleanSingleLine(raw, maxLen) {
+    if (!raw) return "";
+    const s = String(raw).replace(/\s+/g, " ").trim();
+    return s.length > maxLen ? s.slice(0, maxLen - 1).trimEnd() + "…" : s;
+  }
+
+  function normalizeHookEvent(rawEv) {
+    if (!rawEv || typeof rawEv !== "object") return rawEv;
+    const ev = Object.assign({}, rawEv);
+
+    if (ev.lastUserInput) {
+      ev.lastUserInput = cleanSingleLine(ev.lastUserInput, 120);
+    }
+
+    // Fallback parsing when a raw Antigravity hook payload arrives (e.g. remote POSIX sh without python3)
+    const tc = ev.toolCall && typeof ev.toolCall === "object" ? ev.toolCall : null;
+    if (tc) {
+      if (!ev.toolName && tc.name) {
+        ev.toolName = String(tc.name);
+      }
+      const args = tc.args && typeof tc.args === "object" ? tc.args : null;
+      if (args) {
+        if (!ev.toolDetail) {
+          const priorityKeys = [
+            "focus",
+            "toolSummary",
+            "Path",
+            "CommandLine",
+            "query",
+            "Description",
+            "Role",
+            "Action"
+          ];
+          for (const key of priorityKeys) {
+            if (args[key] !== undefined && args[key] !== null) {
+              let val = cleanSingleLine(args[key], 68);
+              if (!val) continue;
+              if (key === "Path") {
+                const segs = val.replace(/\\/g, "/").split("/");
+                val = segs[segs.length - 1] || val;
+              }
+              ev.toolDetail = val;
+              break;
+            }
+          }
+        }
+        if (!ev.focusText && ev.toolName === "update_focus" && args.focus) {
+          ev.focusText = cleanSingleLine(args.focus, 90);
+        }
+        if (!ev.stepsTotal && ev.toolName === "update_steps" && Array.isArray(args.steps)) {
+          let total = 0;
+          let done = 0;
+          let currentTitle = "";
+          for (const st of args.steps) {
+            if (!st || typeof st !== "object") continue;
+            total++;
+            const status = st.status ? String(st.status) : "";
+            const title = st.title ? String(st.title) : "";
+            if (status === "done" || status === "skipped") done++;
+            else if (status === "in_progress" && !currentTitle) currentTitle = cleanSingleLine(title, 64);
+          }
+          if (total > 0) {
+            ev.stepsTotal = total;
+            ev.stepsDone = done;
+            if (currentTitle) ev.currentStep = currentTitle;
+          }
+        }
+      }
+    }
+    return ev;
+  }
+
+  function handleHookEvent(rawEv) {
+    if (!rawEv) return;
+    const ev = normalizeHookEvent(rawEv);
     const now = Date.now();
     const host = ev.host ? String(ev.host).trim() : "local";
     const s = getOrCreateSession(ev.conversationId, host);
@@ -403,7 +476,7 @@
     }
 
     // Auto-focus newly urgent events (finished or asking for input), otherwise keep user's active pick
-    const isUrgent = name === "Stop" || (name === "PreToolUse" && ev.toolName === "ask_question");
+    const isUrgent = name === "Stop" || (name === "PreToolUse" && (ev.toolName === "ask_question"));
     if (isUrgent || !state.userPinnedSessionId || !isSessionActive(state.sessions.get(state.userPinnedSessionId), now)) {
       state.selectedSessionId = s.id;
     }
@@ -489,7 +562,7 @@
       triggerRippleAndNudge();
     }
     // Auto-focus newly urgent events (finished or asking for input), otherwise keep user's active pick
-    const isUrgent = name === "Stop" || (name === "PreToolUse" && ev.toolName === "ask_question");
+    const isUrgent = name === "Stop" || (name === "PreToolUse" && (ev.toolName === "ask_question"));
     if (isUrgent || !state.userPinnedSessionId || !isSessionActive(state.sessions.get(state.userPinnedSessionId), now)) {
       state.selectedSessionId = s.id;
     }

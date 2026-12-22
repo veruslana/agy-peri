@@ -125,16 +125,21 @@ powershell -ExecutionPolicy Bypass -File .\uninstall-plugin.ps1
 
 ## 远程 SSH 进度转发（可选）
 
-本机可直接识别并切换 SSH 远程的 Antigravity 窗口。如需同时接收远程 Linux 服务器的实时进度：
+无论远程会话在独立 SSH 窗口还是主窗口内运行，都可以通过官方 `hooks.json` + SSH 反向转发将远端 Linux 的实时阶段进度、步骤条与完工提醒同步到本机 Peri：
 
 1. 在本机 `~/.ssh/config` 对应主机添加：
    ```sshconfig
    Host my-server
      RemoteForward 47891 127.0.0.1:47891
    ```
-2. 将 `remote/` 上传至远程服务器并执行：
+2. 将 `remote/` 上传至远程服务器并执行（安装后会自动探测连通性，如需自定义端口可传入第二个参数）：
    ```sh
    sh install-remote.sh my-server
+   ```
+3. 随时可在远端验证通道是否打通，或一键卸载：
+   ```sh
+   curl -s http://127.0.0.1:47891/health
+   sh uninstall-remote.sh
    ```
 
 ---

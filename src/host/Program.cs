@@ -1241,6 +1241,8 @@ namespace AgyPeri
                         int read;
                         int headerEnd = -1;
                         int contentLength = 0;
+                        string requestLine = "";
+                        bool sentContinue = false;
 
                         while ((read = ns.Read(buf, 0, buf.Length)) > 0)
                         {
@@ -1253,8 +1255,19 @@ namespace AgyPeri
                                 if (idx >= 0)
                                 {
                                     headerEnd = idx + 4;
-                                    Match m = Regex.Match(headStr.Substring(0, idx), @"Content-Length:\s*(\d+)", RegexOptions.IgnoreCase);
+                                    string headersPart = headStr.Substring(0, idx);
+                                    int firstCrLf = headersPart.IndexOf("\r\n", StringComparison.Ordinal);
+                                    requestLine = firstCrLf > 0 ? headersPart.Substring(0, firstCrLf) : headersPart;
+
+                                    Match m = Regex.Match(headersPart, @"Content-Length:\s*(\d+)", RegexOptions.IgnoreCase);
                                     if (m.Success) int.TryParse(m.Groups[1].Value, out contentLength);
+
+                                    if (!sentContinue && Regex.IsMatch(headersPart, @"Expect:\s*100-continue", RegexOptions.IgnoreCase))
+                                    {
+                                        sentContinue = true;
+                                        byte[] cont = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+                                        ns.Write(cont, 0, cont.Length);
+                                    }
                                 }
                             }
                             if (headerEnd >= 0 && (all.Length - headerEnd) >= contentLength)
@@ -1264,23 +1277,67 @@ namespace AgyPeri
                             if (ms.Length > 256 * 1024) break;
                         }
 
-                        if (headerEnd >= 0)
+                        int port = (_config.HttpPort > 1024 && _config.HttpPort <= 65535)
+                            ? _config.HttpPort
+                            : PeriConstants.DefaultHttpPort;
+
+                        string method = "";
+                        string reqPath = "";
+                        if (!string.IsNullOrEmpty(requestLine))
                         {
-                            byte[] all = ms.ToArray();
-                            int bodyLen = Math.Max(0, all.Length - headerEnd);
-                            string body = Encoding.UTF8.GetString(all, headerEnd, bodyLen).Trim();
-                            if (body.StartsWith("{"))
+                            string[] parts = requestLine.Split(' ');
+                            if (parts.Length >= 2)
                             {
-                                HandleIncomingHookJson(body);
+                                method = parts[0].Trim().ToUpperInvariant();
+                                reqPath = parts[1].Trim();
+                                int qIdx = reqPath.IndexOf('?');
+                                if (qIdx >= 0) reqPath = reqPath.Substring(0, qIdx);
                             }
                         }
 
-                        byte[] resp = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
-                        ns.Write(resp, 0, resp.Length);
+                        if (method == "GET" && (reqPath == "/health" || reqPath == "/"))
+                        {
+                            string healthJson = string.Format("{{\"ok\":true,\"app\":\"agy-peri\",\"port\":{0}}}", port);
+                            WriteHttpJsonResponse(ns, "200 OK", healthJson);
+                            return;
+                        }
+
+                        if (method == "POST" && (reqPath == "/event" || reqPath == "/"))
+                        {
+                            if (headerEnd >= 0)
+                            {
+                                byte[] all = ms.ToArray();
+                                int available = Math.Max(0, all.Length - headerEnd);
+                                int bodyLen = contentLength > 0 ? Math.Min(available, contentLength) : available;
+                                string body = Encoding.UTF8.GetString(all, headerEnd, bodyLen).Trim();
+                                if (body.StartsWith("{"))
+                                {
+                                    HandleIncomingHookJson(body, false);
+                                    WriteHttpJsonResponse(ns, "200 OK", "{}");
+                                    return;
+                                }
+                            }
+                            WriteHttpJsonResponse(ns, "400 Bad Request", "{\"error\":\"invalid_json\"}");
+                            return;
+                        }
+
+                        WriteHttpJsonResponse(ns, "404 Not Found", "{\"error\":\"not_found\"}");
                     }
                 }
             }
             catch { }
+        }
+
+        private static void WriteHttpJsonResponse(NetworkStream ns, string status, string jsonBody)
+        {
+            byte[] bodyBytes = Encoding.UTF8.GetBytes(jsonBody);
+            string header = string.Format(
+                "HTTP/1.1 {0}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {1}\r\nConnection: close\r\n\r\n",
+                status,
+                bodyBytes.Length);
+            byte[] headerBytes = Encoding.ASCII.GetBytes(header);
+            ns.Write(headerBytes, 0, headerBytes.Length);
+            ns.Write(bodyBytes, 0, bodyBytes.Length);
         }
 
         private void StartPipeServer()
@@ -1354,6 +1411,11 @@ namespace AgyPeri
 
         private void HandleIncomingHookJson(string rawJson)
         {
+            HandleIncomingHookJson(rawJson, true);
+        }
+
+        private void HandleIncomingHookJson(string rawJson, bool allowControlCommands)
+        {
             Dispatcher.BeginInvoke(new Action(delegate
             {
                 try
@@ -1361,6 +1423,10 @@ namespace AgyPeri
                     Dictionary<string, object> parsed = _json.Deserialize<Dictionary<string, object>>(rawJson);
                     if (parsed != null && parsed.ContainsKey("_cmd") && parsed["_cmd"] != null)
                     {
+                        if (!allowControlCommands)
+                        {
+                            return;
+                        }
                         string cmd = parsed["_cmd"].ToString();
                         if (cmd == "show")
                         {
