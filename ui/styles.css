@@ -783,6 +783,7 @@ body[data-state="error"] .char-visual {
 }
 
 .icon-btn {
+  position: relative;
   height: 24px;
   min-width: 24px;
   padding: 0 7px;
@@ -794,6 +795,32 @@ body[data-state="error"] .char-visual {
   font-weight: 700;
   cursor: pointer;
   transition: all 0.16s ease;
+}
+
+.icon-btn[data-tip]::after {
+  content: attr(data-tip);
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-1);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity 0.14s ease, transform 0.14s ease;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.28);
+  z-index: 20;
+}
+
+.icon-btn[data-tip]:hover::after {
+  opacity: 1;
+  transform: translateY(0);
 }
 
 .icon-btn:hover {

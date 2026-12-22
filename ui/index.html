@@ -9,7 +9,7 @@
 <body data-theme="dark" data-state="idle" data-mode="capsule" class="anchor-right anchor-bottom">
   <div id="stage" class="stage">
     <!-- ================= CHARACTER / SPRITE SKIN MODE ================= -->
-    <div id="characterStage" class="character-stage hidden" title="单击切回 Antigravity · 拖动移动位置">
+    <div id="characterStage" class="character-stage hidden">
       <div class="char-aura"></div>
       <div class="char-particles" aria-hidden="true">
         <span class="spark s1">✦</span>
@@ -19,7 +19,7 @@
       </div>
       <div class="char-speech hidden" id="charSpeech">做完啦！</div>
       <div id="charVisual" class="char-visual"></div>
-      <div id="charPill" class="char-pill" title="悬停展开详情卡片 · 拖动移动">
+      <div id="charPill" class="char-pill">
         <span class="status-dot"></span>
         <span id="charLabel" class="char-label">待命</span>
         <span id="charTimer" class="char-timer">00:00</span>
@@ -33,7 +33,7 @@
       <div class="capsule-ripple" id="capsuleRipple"></div>
 
       <!-- Collapsed Capsule Layer -->
-      <div id="capsule" class="capsule-layer" title="单击切回 Antigravity · 拖动移动位置">
+      <div id="capsule" class="capsule-layer">
         <div class="orb-wrap">
           <svg class="orb-svg" viewBox="0 0 40 40" aria-hidden="true">
             <defs>
@@ -71,7 +71,7 @@
           <div id="waveBars" class="wave-bars hidden" aria-hidden="true">
             <span></span><span></span><span></span>
           </div>
-          <button id="quickReturnBtn" class="quick-return" type="button" title="切回 Antigravity">
+          <button id="quickReturnBtn" class="quick-return" type="button" aria-label="切回 Antigravity">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M5.5 3.5h7v7" />
               <path d="M12.5 3.5l-9 9" />
@@ -91,10 +91,10 @@
               <span id="cardStatePill" class="state-pill">待命</span>
             </div>
             <div class="card-tools">
-              <button id="btnMute" class="icon-btn" type="button" title="提示音开关">🔊</button>
-              <button id="btnMode" class="icon-btn" type="button" title="切换自动隐身 / 始终显示">AUTO</button>
-              <button id="btnSettings" class="icon-btn" type="button" title="皮肤、提醒与语言设置">⚙</button>
-              <button id="btnHide" class="icon-btn" type="button" title="暂时隐藏">✕</button>
+              <button id="btnMute" class="icon-btn" type="button" aria-label="提示音开关" data-tip="提示音开关">🔊</button>
+              <button id="btnMode" class="icon-btn" type="button" aria-label="切换自动隐身 / 始终显示" data-tip="切换自动隐身 / 始终显示">AUTO</button>
+              <button id="btnSettings" class="icon-btn" type="button" aria-label="皮肤、提醒与语言设置" data-tip="皮肤、提醒与语言设置">⚙</button>
+              <button id="btnHide" class="icon-btn" type="button" aria-label="暂时隐藏" data-tip="暂时隐藏">✕</button>
             </div>
           </div>
 
@@ -156,7 +156,7 @@
               <span id="settingsTitleText" class="settings-title">偏好设置</span>
             </div>
             <div class="card-tools">
-              <button id="btnHideSettings" class="icon-btn" type="button" title="暂时隐藏">✕</button>
+              <button id="btnHideSettings" class="icon-btn" type="button" aria-label="暂时隐藏" data-tip="暂时隐藏">✕</button>
             </div>
           </div>
 
@@ -186,7 +186,7 @@
           </div>
 
           <div class="card-footer">
-            <button id="btnSkinsDir" class="ghost-btn full-w" type="button" title="打开 skins 目录添加自定义二次元角色">＋ 自定义角色 (skins/)</button>
+            <button id="btnSkinsDir" class="ghost-btn full-w" type="button" aria-label="打开 skins 目录添加自定义二次元角色">＋ 自定义角色 (skins/)</button>
           </div>
         </div>
       </div>

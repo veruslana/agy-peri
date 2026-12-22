@@ -162,15 +162,22 @@
     return skin.name || skin.id;
   }
 
+  function setIconTip(el, text) {
+    el.setAttribute("aria-label", text);
+    el.setAttribute("data-tip", text);
+  }
+
   function applyStaticLocale() {
-    elBtnMute.title = t("btnMuteTitle");
-    elBtnMode.title = t("btnModeTitle");
-    elBtnSettings.title = t("btnSettingsTitle");
-    elBtnHide.title = t("btnHideTitle");
-    elBtnHideSettings.title = t("btnHideTitle");
-    elCapsule.title = t("capsuleTooltip");
-    elCharStage.title = t("capsuleTooltip");
-    elQuickReturn.title = t("btnFocusAgy");
+    // Avoid native HTML `title` tooltips inside a WS_EX_NOACTIVATE WebView2 overlay:
+    // Chromium OS tooltips can miss mouseleave on click-through/hide and linger on desktop.
+    setIconTip(elBtnMute, t("btnMuteTitle"));
+    setIconTip(elBtnMode, t("btnModeTitle"));
+    setIconTip(elBtnSettings, t("btnSettingsTitle"));
+    setIconTip(elBtnHide, t("btnHideTitle"));
+    setIconTip(elBtnHideSettings, t("btnHideTitle"));
+    elCapsule.setAttribute("aria-label", t("capsuleTooltip"));
+    elCharStage.setAttribute("aria-label", t("capsuleTooltip"));
+    elQuickReturn.setAttribute("aria-label", t("btnFocusAgy"));
     elTileWorkLabel.textContent = t("tileWorkLabel");
     elTileWaitLabel.textContent = t("tileWaitLabel");
     elSettingsBackText.textContent = t("settingsBack");
@@ -182,7 +189,7 @@
     elBtnModeAutoOpt.textContent = t("modeAutoDesc");
     elBtnModeAlwaysOpt.textContent = t("modeAlwaysDesc");
     elBtnSkinsDir.textContent = t("btnCustomChar");
-    elBtnSkinsDir.title = t("btnCustomCharTitle");
+    elBtnSkinsDir.setAttribute("aria-label", t("btnCustomCharTitle"));
     elBtnFocusAgyText.textContent = t("btnFocusAgy");
     renderSkinPills();
     renderLangPills();
