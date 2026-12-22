@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <sub><strong>动态角色形态</strong>（可选切换，内置 4 态动画角色 Peri，支持自由替换任意皮肤）</sub><br/>
+  <sub><strong>动态角色形态</strong>（可选切换，内置 6 态动画角色 Peri，支持自由替换任意皮肤）</sub><br/>
   <img src="assets/peri-demo.gif" alt="Peri Character Preview" width="840" />
 </p>
 
@@ -34,7 +34,7 @@
 * **阶段进度与摘要**：读取 Antigravity `hooks.json` 步骤进度（`update_steps` / `update_focus`）、当前工具及本地会话最新回复摘要。
 * **多窗口切换**：自动识别所有本机与 SSH / WSL 的 Antigravity UI 窗口，点击一键恢复并置顶。
 * **多皮肤与动态角色**：
-  * 内置深空胶囊、极光磨砂与 4 态逐帧动画角色 **Peri**；
+  * 内置深空胶囊、极光磨砂与 6 态逐帧动画角色 **Peri**（待机 / 思考 / 工作中 / 已完工 / 等待催促 / 报错）；
   * 角色模式下悬停本体触发互动动画并支持跨多屏拖拽，悬停脚下小胶囊（`▴`）展开详情卡片；
   * 皮肤、提醒节点、语言与显隐模式收纳于右上角 `⚙` 设置页。
 * **零外部依赖构建**：使用 Windows 内置 `.NET Framework 4.x` + `WebView2CompositionControl`（整包 ~1 MB），无需 Node.js、Rust、Python 或 Electron。
@@ -95,11 +95,11 @@ powershell -ExecutionPolicy Bypass -File .\uninstall-plugin.ps1
   "theme": "dark",
   "states": {
     "idle": "idle.gif",
-    "thinking": "working.gif",
+    "thinking": "thinking.gif",
     "working": "working.gif",
     "done": "done.gif",
     "waiting": "waiting.gif",
-    "error": "waiting.gif"
+    "error": "error.gif"
   }
 }
 ```

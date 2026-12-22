@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <sub><strong>Animated Character Mode</strong> (Optional — built-in 4-state Peri companion, or drop in your own skin)</sub><br/>
+  <sub><strong>Animated Character Mode</strong> (Optional — built-in 6-state Peri companion, or drop in your own skin)</sub><br/>
   <img src="assets/peri-demo.gif" alt="Peri Character Preview" width="840" />
 </p>
 
@@ -34,7 +34,7 @@
 - **Live Stage Progress &amp; Summary**: Tracks `update_steps`, `update_focus`, active tools, and latest assistant reply snippets via Antigravity's official `hooks.json`.
 - **Multi-UI Window Switcher**: Discovers all open local and SSH / WSL Antigravity UI windows and jumps to any window in one click.
 - **Capsules &amp; Animated Skins**:
-  - Ships with **Obsidian** (dark capsule), **Aurora** (light capsule), and the 4-state animated **Peri** character skin.
+  - Ships with **Obsidian** (dark capsule), **Aurora** (light capsule), and the 6-state animated **Peri** character skin (idle, thinking, working, done, waiting, error).
   - In character mode, hovering the character triggers interactive motion and multi-monitor dragging; hovering the foot pill (`▴`) expands the detail card.
   - Skins, reminders, language, and visibility settings live inside the top-right `⚙` panel.
 - **Zero External Dependencies**: Built with Windows' built-in `.NET Framework 4.x` and `WebView2CompositionControl` (~1 MB). No Electron, Node.js, Rust, or Python required.
@@ -95,11 +95,11 @@ Create a folder inside `skins/` (e.g. `skins/my-character/`) with your media ass
   "theme": "dark",
   "states": {
     "idle": "idle.gif",
-    "thinking": "working.gif",
+    "thinking": "thinking.gif",
     "working": "working.gif",
     "done": "done.gif",
     "waiting": "waiting.gif",
-    "error": "waiting.gif"
+    "error": "error.gif"
   }
 }
 ```

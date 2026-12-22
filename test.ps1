@@ -70,6 +70,18 @@ foreach ($jf in $jsonFiles) {
   }
 }
 
+# 1b. Verify every sprite sheet referenced by peri-mascot exists and each of the 6 states has a distinct sheet
+$mascotManifest = Get-Content (Join-Path $root "skins\peri-mascot\skin.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+$seenSheets = @{}
+foreach ($stName in @("idle", "thinking", "working", "done", "waiting", "error")) {
+  $entry = $mascotManifest.states.$stName
+  $sheetFile = if ($entry -and $entry.sheet) { $entry.sheet } else { "" }
+  $sheetPath = Join-Path (Join-Path $root "skins\peri-mascot") $sheetFile
+  Assert-True "peri-mascot state '$stName' sprite exists ($sheetFile)" ($sheetFile.Length -gt 0 -and (Test-Path $sheetPath) -and (Get-Item $sheetPath).Length -gt 1024)
+  if ($sheetFile) { $seenSheets[$sheetFile] = $true }
+}
+Assert-True "peri-mascot has 6 distinct state sprites" ($seenSheets.Count -eq 6) "got $($seenSheets.Count)"
+
 Write-Host "[Peri Tests] Running HookBridge contract & UTF-8 tests..." -ForegroundColor Cyan
 
 # 2. PreInvocation contract + UTF-8 Chinese preservation

@@ -517,7 +517,16 @@
         ? "Polish Peri morph animation & multi-UI view"
         : "优化 Peri 悬浮胶囊展开动效与多窗口计时";
 
-    if (phase === "working") {
+    if (phase === "thinking") {
+      s.phase = "thinking";
+      s.workStartMs = now - 16000;
+      s.doneAtMs = 0;
+      s.seen = false;
+      s.stepCount = 1;
+      s.toolName = "";
+      s.toolDetail = "";
+      s.detailKind = "";
+    } else if (phase === "working") {
       s.phase = "working";
       s.workStartMs = now - 42000;
       s.doneAtMs = 0;
@@ -561,11 +570,8 @@
       s.detailKind = "error";
       triggerRippleAndNudge();
     }
-    // Auto-focus newly urgent events (finished or asking for input), otherwise keep user's active pick
-    const isUrgent = name === "Stop" || (name === "PreToolUse" && (ev.toolName === "ask_question"));
-    if (isUrgent || !state.userPinnedSessionId || !isSessionActive(state.sessions.get(state.userPinnedSessionId), now)) {
-      state.selectedSessionId = s.id;
-    }
+    state.selectedSessionId = s.id;
+    state.userPinnedSessionId = null;
     renderAll();
   }
 
