@@ -104,6 +104,10 @@ namespace AgyPeri
         private bool _lastCheckedFgIsAgy;
         private int _pollTickCount;
         private int _enumInFlight;
+        private bool _hasSeenAgyWindow;
+        private int _emptyAgyPollStreak;
+        private bool _isShuttingDown;
+        private const int AgyExitGracePolls = 3;
         private List<Dictionary<string, object>> _agyWindows = new List<Dictionary<string, object>>();
         private string _lastWindowsSignature = "";
         private TcpListener _loopbackListener;
@@ -345,6 +349,12 @@ namespace AgyPeri
             _locales = DiscoverLocales();
             EnsureValidLanguage();
             _agyWindows = EnumerateAgyWindows();
+            _lastWindowsSignature = BuildWindowsSignature(_agyWindows);
+            if (_agyWindows.Count > 0)
+            {
+                _hasSeenAgyWindow = true;
+                _emptyAgyPollStreak = 0;
+            }
             RebuildWindowsTraySubmenu();
             ApplyTrayLocale();
             Dictionary<string, object> msg = new Dictionary<string, object>();
@@ -808,10 +818,28 @@ namespace AgyPeri
                         {
                             List<Dictionary<string, object>> wins = EnumerateAgyWindows();
                             string sig = BuildWindowsSignature(wins);
-                            if (sig != _lastWindowsSignature)
+                            bool hasWins = wins.Count > 0;
+                            bool sigChanged = (sig != _lastWindowsSignature);
+                            if (sigChanged)
                             {
                                 _lastWindowsSignature = sig;
-                                Dispatcher.BeginInvoke(new Action(delegate
+                            }
+
+                            Dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                if (_isShuttingDown) return;
+
+                                if (hasWins)
+                                {
+                                    _hasSeenAgyWindow = true;
+                                    _emptyAgyPollStreak = 0;
+                                }
+                                else if (_hasSeenAgyWindow)
+                                {
+                                    _emptyAgyPollStreak++;
+                                }
+
+                                if (sigChanged)
                                 {
                                     _agyWindows = wins;
                                     RebuildWindowsTraySubmenu();
@@ -820,8 +848,13 @@ namespace AgyPeri
                                     wMsg["windows"] = _agyWindows;
                                     PostToJs(_json.Serialize(wMsg));
                                     UpdateOverlayVisibility(false);
-                                }));
-                            }
+                                }
+
+                                if (_hasSeenAgyWindow && _emptyAgyPollStreak >= AgyExitGracePolls && !_isDragging)
+                                {
+                                    ShutdownPeri();
+                                }
+                            }));
                         }
                         catch { }
                         finally
@@ -905,6 +938,11 @@ namespace AgyPeri
             bool shouldShow;
             if (_forceHidden)
             {
+                shouldShow = false;
+            }
+            else if (_hasSeenAgyWindow && _agyWindows.Count == 0)
+            {
+                // All Antigravity windows closed — hide immediately in both Auto and Always modes while exit grace counts down
                 shouldShow = false;
             }
             else if (_config.VisibilityMode == "always" || _previewForced)
@@ -1608,9 +1646,7 @@ namespace AgyPeri
             _quitItem = new Forms.ToolStripMenuItem();
             _quitItem.Click += delegate
             {
-                _trayIcon.Visible = false;
-                Close();
-                Application.Current.Shutdown();
+                ShutdownPeri();
             };
             menu.Items.Add(_quitItem);
 
@@ -1838,6 +1874,21 @@ namespace AgyPeri
                 File.AppendAllText(logPath, DateTime.Now.ToString("s") + " [host] " + msg + Environment.NewLine, new UTF8Encoding(false));
             }
             catch { }
+        }
+
+        private void ShutdownPeri()
+        {
+            if (_isShuttingDown) return;
+            _isShuttingDown = true;
+            if (_trayIcon != null)
+            {
+                _trayIcon.Visible = false;
+            }
+            Close();
+            if (Application.Current != null)
+            {
+                Application.Current.Shutdown();
+            }
         }
 
         private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
