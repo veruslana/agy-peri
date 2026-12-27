@@ -176,6 +176,9 @@ if ($shExe) {
     $scriptPosix = (Join-Path $root "remote\peri-remote-hook.sh").Replace('\', '/')
     $psi.Arguments = "`"$scriptPosix`" --dry-run"
     $psi.EnvironmentVariables["PERI_HOST_TAG"] = $hostTag
+    # Force non-UTF8 cp1252 defaults to match English windows-latest GitHub Actions runners
+    $psi.EnvironmentVariables["PYTHONIOENCODING"] = "cp1252"
+    $psi.EnvironmentVariables["PYTHONUTF8"] = "0"
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true

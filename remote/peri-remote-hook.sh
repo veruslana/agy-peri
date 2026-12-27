@@ -33,16 +33,16 @@ elif command -v python >/dev/null 2>&1 && python -c 'import sys; sys.exit(0 if s
 fi
 
 if [ -n "$PY_BIN" ]; then
-  PY_OUT="$(PERI_HOST_TAG="$PERI_HOST_TAG" "$PY_BIN" - <<'PY' "$PAYLOAD" 2>/dev/null
+  PY_SCRIPT='
 import json, os, re, sys, time, urllib.request
 
-raw = sys.argv[1] if len(sys.argv) > 1 else ""
+raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
 host = os.environ.get("PERI_HOST_TAG", "remote").strip() or "remote"
 
-RX_SUBAGENT_ID = re.compile(r'\\?"conversationId\\?"\s*:\s*\\?"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\\?"')
-RX_SENDER_UUID = re.compile(r'sender=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?![/\w-])')
-RX_BG_START = re.compile(r'Tool is running as a background task with task id:\s*([A-Za-z0-9_./-]+)')
-RX_BG_DONE = re.compile(r'Task id \\?"([^"\\]+)\\?" (?:finished|was canceled|was cancelled|exited|failed)|Task \\?"([^"\\]+)\\?" (?:cancelled|canceled|killed)|sender=([0-9a-fA-F-]{36}/task-[0-9]+)')
+RX_SUBAGENT_ID = re.compile(r"\\?\"conversationId\\?\"\s*:\s*\\?\"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\\?\"")
+RX_SENDER_UUID = re.compile(r"sender=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?![/\w-])")
+RX_BG_START = re.compile(r"Tool is running as a background task with task id:\s*([A-Za-z0-9_./-]+)")
+RX_BG_DONE = re.compile(r"Task id \\?\"([^\"\\]+)\\?\" (?:finished|was canceled|was cancelled|exited|failed)|Task \\?\"([^\"\\]+)\\?\" (?:cancelled|canceled|killed)|sender=([0-9a-fA-F-]{36}/task-[0-9]+)")
 
 ASYNC_TOOLS = {
     "invoke_subagent", "run_command", "run_workflow",
@@ -85,9 +85,9 @@ def inspect_transcript(tpath, ev, extract_async):
         for line in reversed(lines):
             if not (line.startswith("{") and line.endswith("}")):
                 continue
-            if '"USER_INPUT"' in line:
+            if "\"USER_INPUT\"" in line:
                 break
-            if '"PLANNER_RESPONSE"' not in line:
+            if "\"PLANNER_RESPONSE\"" not in line:
                 continue
             try:
                 obj = json.loads(line)
@@ -119,7 +119,7 @@ def inspect_transcript(tpath, ev, extract_async):
                 running_bg.clear()
                 prev_daemon = False
                 continue
-            if '"PLANNER_RESPONSE"' in line:
+            if "\"PLANNER_RESPONSE\"" in line:
                 prev_daemon = ("IsDaemon" in line and "true" in line.lower())
                 continue
             if "Created the following subagent:" in line:
@@ -132,10 +132,10 @@ def inspect_transcript(tpath, ev, extract_async):
             if "Tool is running as a background task with task id:" in line and not prev_daemon:
                 m = RX_BG_START.search(line)
                 if m:
-                    tid = m.group(1).rstrip('\\",.;')
+                    tid = m.group(1).rstrip("\\\",.;")
                     if tid:
                         running_bg.add(tid)
-            if '"SYSTEM_MESSAGE"' in line or "cancelled" in line.lower() or "canceled" in line.lower() or "killed" in line.lower():
+            if "\"SYSTEM_MESSAGE\"" in line or "cancelled" in line.lower() or "canceled" in line.lower() or "killed" in line.lower():
                 for sm in RX_SENDER_UUID.finditer(line):
                     cid = sm.group(1)
                     if cid in spawned_set:
@@ -252,13 +252,14 @@ if event_name in ("Stop", "PreInvocation", "PostToolUse") and src.get("transcrip
 if event_name in ("SessionStart", "PreInvocation", "Stop") and ev.get("conversationId"):
     query_remote_ls_meta(str(ev["conversationId"]), ev)
 
-print(event_name)
-print(json.dumps(ev, ensure_ascii=False, separators=(",", ":")))
-PY
-)"
+out = event_name + "\n" + json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n"
+sys.stdout.buffer.write(out.encode("utf-8"))
+sys.stdout.buffer.flush()
+'
+  PY_OUT="$(printf '%s' "$PAYLOAD" | PYTHONUTF8=1 PYTHONIOENCODING=utf-8 PERI_HOST_TAG="$PERI_HOST_TAG" "$PY_BIN" -c "$PY_SCRIPT" 2>/dev/null)"
   if [ -n "$PY_OUT" ]; then
-    EVENT_NAME="$(printf '%s\n' "$PY_OUT" | sed -n '1p')"
-    FORWARD="$(printf '%s\n' "$PY_OUT" | sed -n '2p')"
+    EVENT_NAME="$(printf '%s\n' "$PY_OUT" | sed -n '1p' | tr -d '\r')"
+    FORWARD="$(printf '%s\n' "$PY_OUT" | sed -n '2p' | tr -d '\r')"
   fi
 fi
 
