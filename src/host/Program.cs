@@ -112,6 +112,29 @@ namespace AgyPeri
         private string _lastWindowsSignature = "";
         private TcpListener _loopbackListener;
 
+        private class LsEndpoint
+        {
+            public string Address;
+            public string Token;
+        }
+
+        private class ConvMeta
+        {
+            public string Id;
+            public string ParentId;
+            public string RootId;
+            public string Title;
+            public string RunState;
+        }
+
+        private readonly object _lsLock = new object();
+        private LsEndpoint _defaultLsEndpoint;
+        private readonly Dictionary<string, LsEndpoint> _convLsEndpoints = new Dictionary<string, LsEndpoint>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ConvMeta> _convMetaCache = new Dictionary<string, ConvMeta>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _watchedRootIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private DispatcherTimer _bgTreePollTimer;
+        private int _bgTreePollInFlight;
+
         private const double CanvasW = 364;
         private const double CanvasH = 490;
         private Rect _hitRect = new Rect(CanvasW - 20 - 226, CanvasH - 20 - 52, 226, 52);
@@ -132,6 +155,10 @@ namespace AgyPeri
             _config = LoadConfig();
             _locales = DiscoverLocales();
             EnsureValidLanguage();
+            RegisterLsEndpoint(
+                "",
+                Environment.GetEnvironmentVariable("ANTIGRAVITY_LS_ADDRESS"),
+                Environment.GetEnvironmentVariable("ANTIGRAVITY_CSRF_TOKEN"));
             _agyIsForeground = DetectAntigravityForeground();
             if (showImmediately)
             {
@@ -329,6 +356,7 @@ namespace AgyPeri
             StartLoopbackHttpServer();
             StartFocusMonitor();
             StartHoverGuardTimer();
+            InitBgTreePollTimer();
         }
 
         private void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
@@ -626,6 +654,32 @@ namespace AgyPeri
                     _forceHidden = true;
                     _previewForced = false;
                     UpdateOverlayVisibility(false);
+                }
+                else if (type == "verifyIdle")
+                {
+                    string rootId = msg.ContainsKey("rootId") && msg["rootId"] != null ? msg["rootId"].ToString() : "";
+                    long verifySeq = 0;
+                    if (msg.ContainsKey("verifySeq") && msg["verifySeq"] != null)
+                    {
+                        long.TryParse(msg["verifySeq"].ToString(), out verifySeq);
+                    }
+                    HandleVerifyIdleRequest(rootId, verifySeq);
+                }
+                else if (type == "watchRoots")
+                {
+                    List<string> roots = new List<string>();
+                    if (msg.ContainsKey("rootIds") && msg["rootIds"] is System.Collections.ArrayList)
+                    {
+                        foreach (object o in (System.Collections.ArrayList)msg["rootIds"])
+                        {
+                            if (o != null)
+                            {
+                                string rid = o.ToString().Trim();
+                                if (rid.Length > 0) roots.Add(rid);
+                            }
+                        }
+                    }
+                    UpdateWatchedRoots(roots);
                 }
             }
             catch (Exception ex)
@@ -1454,52 +1508,103 @@ namespace AgyPeri
 
         private void HandleIncomingHookJson(string rawJson, bool allowControlCommands)
         {
+            // Parse & strip private local-pipe LS credentials off the UI thread,
+            // and enrich with cached/live ConversationService tree metadata when available.
+            Dictionary<string, object> parsed = null;
+            try
+            {
+                JavaScriptSerializer localSer = new JavaScriptSerializer();
+                localSer.MaxJsonLength = 1024 * 1024 * 4;
+                parsed = localSer.Deserialize<Dictionary<string, object>>(rawJson);
+            }
+            catch (Exception ex)
+            {
+                LogError("Malformed incoming hook JSON: " + ex.Message);
+                return;
+            }
+
+            if (parsed == null) return;
+
+            bool hasLsCreds = false;
+            string lsAddr = null;
+            string lsToken = null;
+            if (parsed.ContainsKey("_lsAddr"))
+            {
+                if (allowControlCommands && parsed["_lsAddr"] != null) lsAddr = parsed["_lsAddr"].ToString();
+                parsed.Remove("_lsAddr");
+            }
+            if (parsed.ContainsKey("_lsToken"))
+            {
+                if (allowControlCommands && parsed["_lsToken"] != null) lsToken = parsed["_lsToken"].ToString();
+                parsed.Remove("_lsToken");
+            }
+            if (allowControlCommands && !string.IsNullOrEmpty(lsAddr) && !string.IsNullOrEmpty(lsToken))
+            {
+                hasLsCreds = true;
+                string cidForEp = parsed.ContainsKey("conversationId") && parsed["conversationId"] != null
+                    ? parsed["conversationId"].ToString()
+                    : "";
+                RegisterLsEndpoint(cidForEp, lsAddr, lsToken);
+            }
+
+            if (parsed.ContainsKey("_cmd") && parsed["_cmd"] != null)
+            {
+                if (!allowControlCommands) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    string cmd = parsed["_cmd"].ToString();
+                    if (cmd == "show")
+                    {
+                        _forceHidden = false;
+                        _previewForced = true;
+                        UpdateOverlayVisibility(false);
+                        return;
+                    }
+                    if (cmd == "demo")
+                    {
+                        string phase = parsed.ContainsKey("phase") && parsed["phase"] != null ? parsed["phase"].ToString() : "working";
+                        SendDemoEvent(phase);
+                        return;
+                    }
+                    if (cmd == "mode" && parsed.ContainsKey("value") && parsed["value"] != null)
+                    {
+                        _config.VisibilityMode = parsed["value"].ToString();
+                        SaveConfig();
+                        SyncTrayModeChecks();
+                        PushInitPayload();
+                        UpdateOverlayVisibility(false);
+                        return;
+                    }
+                }));
+                return;
+            }
+
+            // Enrich local hook events with authoritative ConversationService metadata
+            // (off UI thread so WPF stays 60fps; zero latency added to Antigravity hook process).
+            if (allowControlCommands && !Dispatcher.CheckAccess())
+            {
+                TryEnrichEventWithConversationService(parsed, hasLsCreds);
+            }
+
+            string sanitizedJson;
+            try
+            {
+                JavaScriptSerializer outSer = new JavaScriptSerializer();
+                outSer.MaxJsonLength = 1024 * 1024 * 4;
+                sanitizedJson = outSer.Serialize(parsed);
+            }
+            catch (Exception ex)
+            {
+                LogError("Failed to serialize sanitized hook JSON: " + ex.Message);
+                return;
+            }
+
             Dispatcher.BeginInvoke(new Action(delegate
             {
-                try
-                {
-                    Dictionary<string, object> parsed = _json.Deserialize<Dictionary<string, object>>(rawJson);
-                    if (parsed != null && parsed.ContainsKey("_cmd") && parsed["_cmd"] != null)
-                    {
-                        if (!allowControlCommands)
-                        {
-                            return;
-                        }
-                        string cmd = parsed["_cmd"].ToString();
-                        if (cmd == "show")
-                        {
-                            _forceHidden = false;
-                            _previewForced = true;
-                            UpdateOverlayVisibility(false);
-                            return;
-                        }
-                        if (cmd == "demo")
-                        {
-                            string phase = parsed.ContainsKey("phase") && parsed["phase"] != null ? parsed["phase"].ToString() : "working";
-                            SendDemoEvent(phase);
-                            return;
-                        }
-                        if (cmd == "mode" && parsed.ContainsKey("value") && parsed["value"] != null)
-                        {
-                            _config.VisibilityMode = parsed["value"].ToString();
-                            SaveConfig();
-                            SyncTrayModeChecks();
-                            PushInitPayload();
-                            UpdateOverlayVisibility(false);
-                            return;
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    LogError("Malformed incoming hook JSON: " + ex.Message);
-                    return;
-                }
-
                 _hasActivity = true;
                 _forceHidden = false;
 
-                string envelope = "{\"type\":\"hookEvent\",\"event\":" + rawJson + "}";
+                string envelope = "{\"type\":\"hookEvent\",\"event\":" + sanitizedJson + "}";
                 if (_webReady)
                 {
                     PostToJs(envelope);
@@ -1511,6 +1616,372 @@ namespace AgyPeri
 
                 UpdateOverlayVisibility(false);
             }));
+        }
+
+        private void RegisterLsEndpoint(string conversationId, string addr, string token)
+        {
+            if (string.IsNullOrEmpty(addr) || string.IsNullOrEmpty(token)) return;
+            LsEndpoint ep = new LsEndpoint { Address = addr.Trim(), Token = token.Trim() };
+            if (string.IsNullOrEmpty(ep.Address) || string.IsNullOrEmpty(ep.Token)) return;
+            lock (_lsLock)
+            {
+                _defaultLsEndpoint = ep;
+                if (!string.IsNullOrEmpty(conversationId))
+                {
+                    _convLsEndpoints[conversationId] = ep;
+                }
+            }
+        }
+
+        private LsEndpoint GetLsEndpoint(string conversationId)
+        {
+            lock (_lsLock)
+            {
+                LsEndpoint ep;
+                if (!string.IsNullOrEmpty(conversationId) && _convLsEndpoints.TryGetValue(conversationId, out ep))
+                {
+                    return ep;
+                }
+                return _defaultLsEndpoint;
+            }
+        }
+
+        private void TryEnrichEventWithConversationService(Dictionary<string, object> ev, bool hasDirectCreds)
+        {
+            try
+            {
+                string cid = ev.ContainsKey("conversationId") && ev["conversationId"] != null
+                    ? ev["conversationId"].ToString().Trim()
+                    : "";
+                if (string.IsNullOrEmpty(cid)) return;
+
+                LsEndpoint ep = GetLsEndpoint(cid);
+                if (ep == null) return;
+
+                ConvMeta meta = null;
+                lock (_lsLock)
+                {
+                    _convMetaCache.TryGetValue(cid, out meta);
+                }
+
+                if (meta == null)
+                {
+                    meta = QueryGetConversation(ep, cid, 280);
+                    if (meta != null)
+                    {
+                        lock (_lsLock)
+                        {
+                            _convMetaCache[cid] = meta;
+                            if (!string.IsNullOrEmpty(meta.RootId))
+                            {
+                                _convLsEndpoints[meta.RootId] = ep;
+                            }
+                        }
+                    }
+                }
+
+                if (meta != null)
+                {
+                    if (!string.IsNullOrEmpty(meta.ParentId)) ev["parentConversationId"] = meta.ParentId;
+                    if (!string.IsNullOrEmpty(meta.RootId)) ev["rootConversationId"] = meta.RootId;
+                    if (!string.IsNullOrEmpty(meta.Title)) ev["conversationTitle"] = meta.Title;
+                }
+
+                string hookName = ev.ContainsKey("hookEventName") && ev["hookEventName"] != null
+                    ? ev["hookEventName"].ToString()
+                    : "";
+
+                if (string.Equals(hookName, "Stop", StringComparison.OrdinalIgnoreCase))
+                {
+                    string rootId = (meta != null && !string.IsNullOrEmpty(meta.RootId)) ? meta.RootId : cid;
+                    // Only run live tree check when the root conversation itself stops
+                    if (string.Equals(rootId, cid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string rootRunState;
+                        List<string> activeChildren;
+                        if (QueryTreeStatus(ep, rootId, 350, out rootRunState, out activeChildren))
+                        {
+                            ev["lsAvailable"] = true;
+                            ev["lsRootRunning"] = IsRunStateActive(rootRunState);
+                            ev["lsActiveChildCount"] = activeChildren.Count;
+                            if (activeChildren.Count > 0)
+                            {
+                                ev["lsActiveChildIds"] = activeChildren.ToArray();
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static bool IsRunStateActive(string runState)
+        {
+            return string.Equals(runState, "RUN_STATE_RUNNING", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(runState, "RUN_STATE_CANCELLING", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private Dictionary<string, object> CallConversationService(LsEndpoint ep, string method, string jsonBody, int timeoutMs)
+        {
+            if (ep == null || string.IsNullOrEmpty(ep.Address) || string.IsNullOrEmpty(ep.Token)) return null;
+            try
+            {
+                string url = "http://" + ep.Address + "/product.v1.ConversationService/" + method;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "POST";
+                req.ContentType = "application/json";
+                req.Headers["Connect-Protocol-Version"] = "1";
+                req.Headers["x-antigravity-csrf-token"] = ep.Token;
+                req.Proxy = null; // Never route local loopback calls through Windows system proxy
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+
+                byte[] bodyBytes = Encoding.UTF8.GetBytes(jsonBody);
+                req.ContentLength = bodyBytes.Length;
+                using (Stream rs = req.GetRequestStream())
+                {
+                    rs.Write(bodyBytes, 0, bodyBytes.Length);
+                }
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream stream = resp.GetResponseStream())
+                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                {
+                    string txt = reader.ReadToEnd();
+                    JavaScriptSerializer ser = new JavaScriptSerializer();
+                    ser.MaxJsonLength = 1024 * 1024 * 4;
+                    return ser.Deserialize<Dictionary<string, object>>(txt);
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private ConvMeta QueryGetConversation(LsEndpoint ep, string cid, int timeoutMs)
+        {
+            JavaScriptSerializer ser = new JavaScriptSerializer();
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["conversationId"] = cid;
+            Dictionary<string, object> data = CallConversationService(ep, "GetConversation", ser.Serialize(body), timeoutMs);
+            if (data == null) return null;
+
+            ConvMeta meta = new ConvMeta { Id = cid, RootId = cid, ParentId = "", Title = "", RunState = "" };
+            if (data.ContainsKey("metadata") && data["metadata"] is Dictionary<string, object>)
+            {
+                Dictionary<string, object> md = (Dictionary<string, object>)data["metadata"];
+                if (md.ContainsKey("parentConversationId") && md["parentConversationId"] != null)
+                {
+                    meta.ParentId = md["parentConversationId"].ToString().Trim();
+                }
+                if (md.ContainsKey("rootConversationId") && md["rootConversationId"] != null)
+                {
+                    string rid = md["rootConversationId"].ToString().Trim();
+                    if (rid.Length > 0) meta.RootId = rid;
+                }
+            }
+            if (data.ContainsKey("annotations") && data["annotations"] is Dictionary<string, object>)
+            {
+                Dictionary<string, object> ann = (Dictionary<string, object>)data["annotations"];
+                if (ann.ContainsKey("title") && ann["title"] != null)
+                {
+                    meta.Title = ann["title"].ToString().Trim();
+                }
+            }
+            if (data.ContainsKey("state") && data["state"] is Dictionary<string, object>)
+            {
+                Dictionary<string, object> st = (Dictionary<string, object>)data["state"];
+                if (st.ContainsKey("runState") && st["runState"] != null)
+                {
+                    meta.RunState = st["runState"].ToString().Trim();
+                }
+            }
+            return meta;
+        }
+
+        private bool QueryTreeStatus(LsEndpoint ep, string rootId, int timeoutMs, out string rootRunState, out List<string> activeChildren)
+        {
+            rootRunState = "";
+            activeChildren = new List<string>();
+            if (ep == null || string.IsNullOrEmpty(rootId)) return false;
+
+            ConvMeta rootMeta = QueryGetConversation(ep, rootId, timeoutMs);
+            if (rootMeta == null) return false;
+            rootRunState = rootMeta.RunState ?? "";
+
+            // BFS descendants up to depth 3 to detect nested subagents / swarm helpers
+            JavaScriptSerializer ser = new JavaScriptSerializer();
+            HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Queue<KeyValuePair<string, int>> queue = new Queue<KeyValuePair<string, int>>();
+            visited.Add(rootId);
+            queue.Enqueue(new KeyValuePair<string, int>(rootId, 0));
+
+            int inspected = 0;
+            while (queue.Count > 0 && inspected < 30)
+            {
+                KeyValuePair<string, int> cur = queue.Dequeue();
+                if (cur.Value >= 3) continue;
+
+                Dictionary<string, object> reqBody = new Dictionary<string, object>();
+                reqBody["parentConversationId"] = cur.Key;
+                reqBody["pageSize"] = 25;
+                Dictionary<string, object> listResp = CallConversationService(ep, "ListConversations", ser.Serialize(reqBody), timeoutMs);
+                if (listResp == null || !listResp.ContainsKey("conversations")) continue;
+
+                System.Collections.ArrayList convs = listResp["conversations"] as System.Collections.ArrayList;
+                if (convs == null) continue;
+
+                foreach (object item in convs)
+                {
+                    Dictionary<string, object> c = item as Dictionary<string, object>;
+                    if (c == null || !c.ContainsKey("id") || c["id"] == null) continue;
+                    string childId = c["id"].ToString().Trim();
+                    if (childId.Length == 0 || !visited.Add(childId)) continue;
+                    inspected++;
+
+                    string childRunState = "";
+                    if (c.ContainsKey("state") && c["state"] is Dictionary<string, object>)
+                    {
+                        Dictionary<string, object> st = (Dictionary<string, object>)c["state"];
+                        if (st.ContainsKey("runState") && st["runState"] != null)
+                        {
+                            childRunState = st["runState"].ToString().Trim();
+                        }
+                    }
+
+                    // Cache parent/root relationship for child so future hook events resolve immediately
+                    lock (_lsLock)
+                    {
+                        if (!_convMetaCache.ContainsKey(childId))
+                        {
+                            _convMetaCache[childId] = new ConvMeta
+                            {
+                                Id = childId,
+                                ParentId = cur.Key,
+                                RootId = rootId,
+                                Title = "",
+                                RunState = childRunState
+                            };
+                        }
+                        _convLsEndpoints[childId] = ep;
+                    }
+
+                    if (IsRunStateActive(childRunState))
+                    {
+                        activeChildren.Add(childId);
+                    }
+
+                    if (cur.Value + 1 < 3)
+                    {
+                        queue.Enqueue(new KeyValuePair<string, int>(childId, cur.Value + 1));
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        private void HandleVerifyIdleRequest(string rootId, long verifySeq)
+        {
+            if (string.IsNullOrEmpty(rootId)) return;
+            Task.Run(delegate
+            {
+                LsEndpoint ep = GetLsEndpoint(rootId);
+                Dictionary<string, object> reply = new Dictionary<string, object>();
+                reply["type"] = "sessionTreeStatus";
+                reply["rootId"] = rootId;
+                reply["verifySeq"] = verifySeq;
+
+                string rootRunState;
+                List<string> activeChildren;
+                if (ep != null && QueryTreeStatus(ep, rootId, 400, out rootRunState, out activeChildren))
+                {
+                    reply["lsAvailable"] = true;
+                    reply["rootRunState"] = rootRunState;
+                    reply["activeChildCount"] = activeChildren.Count;
+                    reply["activeChildIds"] = activeChildren.ToArray();
+                }
+                else
+                {
+                    reply["lsAvailable"] = false;
+                }
+
+                string json = new JavaScriptSerializer().Serialize(reply);
+                Dispatcher.BeginInvoke(new Action(delegate { PostToJs(json); }));
+            });
+        }
+
+        private void UpdateWatchedRoots(List<string> roots)
+        {
+            bool hasAny;
+            lock (_lsLock)
+            {
+                _watchedRootIds.Clear();
+                foreach (string r in roots)
+                {
+                    _watchedRootIds.Add(r);
+                }
+                hasAny = _watchedRootIds.Count > 0;
+            }
+            if (_bgTreePollTimer != null)
+            {
+                if (hasAny && !_bgTreePollTimer.IsEnabled) _bgTreePollTimer.Start();
+                else if (!hasAny && _bgTreePollTimer.IsEnabled) _bgTreePollTimer.Stop();
+            }
+        }
+
+        private void InitBgTreePollTimer()
+        {
+            _bgTreePollTimer = new DispatcherTimer();
+            _bgTreePollTimer.Interval = TimeSpan.FromMilliseconds(2000);
+            _bgTreePollTimer.Tick += delegate
+            {
+                if (_isShuttingDown) return;
+                List<string> snapshot;
+                lock (_lsLock)
+                {
+                    if (_watchedRootIds.Count == 0)
+                    {
+                        _bgTreePollTimer.Stop();
+                        return;
+                    }
+                    snapshot = new List<string>(_watchedRootIds);
+                }
+                if (Interlocked.CompareExchange(ref _bgTreePollInFlight, 1, 0) != 0) return;
+
+                Task.Run(delegate
+                {
+                    try
+                    {
+                        JavaScriptSerializer ser = new JavaScriptSerializer();
+                        foreach (string rootId in snapshot)
+                        {
+                            LsEndpoint ep = GetLsEndpoint(rootId);
+                            if (ep == null) continue;
+                            string rootRunState;
+                            List<string> activeChildren;
+                            if (QueryTreeStatus(ep, rootId, 400, out rootRunState, out activeChildren))
+                            {
+                                Dictionary<string, object> msg = new Dictionary<string, object>();
+                                msg["type"] = "sessionTreeStatus";
+                                msg["rootId"] = rootId;
+                                msg["lsAvailable"] = true;
+                                msg["rootRunState"] = rootRunState;
+                                msg["activeChildCount"] = activeChildren.Count;
+                                msg["activeChildIds"] = activeChildren.ToArray();
+                                string json = ser.Serialize(msg);
+                                Dispatcher.BeginInvoke(new Action(delegate { PostToJs(json); }));
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _bgTreePollInFlight, 0);
+                    }
+                });
+            };
         }
 
         private void SendDemoEvent(string demoPhase)
@@ -1899,6 +2370,7 @@ namespace AgyPeri
                 try { _loopbackListener.Stop(); } catch { }
             }
             if (_focusPollTimer != null) _focusPollTimer.Stop();
+            if (_bgTreePollTimer != null) _bgTreePollTimer.Stop();
             if (_isDragging) CompositionTarget.Rendering -= OnDragRendering;
             if (_hoverGuardTimer != null) _hoverGuardTimer.Stop();
             if (_trayIcon != null)

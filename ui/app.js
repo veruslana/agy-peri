@@ -15,6 +15,8 @@
 
   const MILESTONE_CHOICES = [3, 5, 10, 15, 20];
   const MAX_WAIT_DISPLAY_MIN = 30;
+  const DONE_CONFIRM_GRACE_MS = 2000;
+  const VERIFY_IDLE_FALLBACK_MS = 700;
 
   const state = {
     config: {
@@ -31,8 +33,11 @@
     agyForeground: false,
     overlayVisible: true,
     sessions: new Map(),
+    childToRoot: new Map(),
     selectedSessionId: null,
     userPinnedSessionId: null,
+    watchedRootsSig: "",
+    verifySeqCounter: 0,
     morphPhase: "collapsed", // collapsed | expanded | collapsing
     settingsOpen: false,
     lastCharAssetKey: "",
@@ -283,6 +288,18 @@
     elShell.classList.add("nudge");
   }
 
+  function resolveRootId(id) {
+    let cur = id || "default";
+    const visited = new Set();
+    for (let i = 0; i < 8; i++) {
+      const next = state.childToRoot.get(cur);
+      if (!next || next === cur || visited.has(next)) break;
+      visited.add(cur);
+      cur = next;
+    }
+    return cur;
+  }
+
   function getOrCreateSession(id, host) {
     const sid = id || "default";
     if (!state.sessions.has(sid)) {
@@ -308,12 +325,263 @@
         seen: true,
         firedMilestones: new Set(),
         history: [],
+        children: new Map(),
+        activeBgTaskCount: 0,
+        waitingBgFromFullyIdleFalse: false,
+        bgEnteredAtMs: 0,
+        lsActiveChildIds: [],
+        lsIdleStreak: 0,
+        pendingDoneTimer: null,
+        pendingDoneFallbackTimer: null,
+        pendingDoneSeq: 0,
+        pendingDoneWasActive: false,
+        pendingDoneAtMs: 0,
         updatedAt: Date.now()
       });
     }
     const s = state.sessions.get(sid);
     if (host) s.host = host;
     return s;
+  }
+
+  function cancelPendingDone(s) {
+    if (!s) return;
+    if (s.pendingDoneTimer) {
+      clearTimeout(s.pendingDoneTimer);
+      s.pendingDoneTimer = null;
+    }
+    if (s.pendingDoneFallbackTimer) {
+      clearTimeout(s.pendingDoneFallbackTimer);
+      s.pendingDoneFallbackTimer = null;
+    }
+    s.pendingDoneSeq = ++state.verifySeqCounter;
+  }
+
+  function linkChildToRoot(childId, parentOrRootId, host) {
+    if (!childId || !parentOrRootId || childId === parentOrRootId) return;
+    const rootId = resolveRootId(parentOrRootId);
+    if (!rootId || rootId === childId) return;
+
+    state.childToRoot.set(childId, rootId);
+    const root = getOrCreateSession(rootId, host);
+
+    // Reparent any existing orphan session created before parent-child link was known
+    if (state.sessions.has(childId)) {
+      const orphan = state.sessions.get(childId);
+      cancelPendingDone(orphan);
+      const childPhase =
+        orphan.phase === "thinking" ||
+        orphan.phase === "working" ||
+        orphan.phase === "waiting_input" ||
+        orphan.phase === "waiting_bg" ||
+        orphan.phase === "pending_done"
+          ? orphan.phase === "pending_done"
+            ? "thinking"
+            : orphan.phase
+          : orphan.phase === "error"
+          ? "error"
+          : "done";
+
+      root.children.set(childId, {
+        id: childId,
+        phase: childPhase,
+        toolName: orphan.toolName || "",
+        toolDetail: orphan.toolDetail || "",
+        focusText: orphan.focusText || "",
+        waitingInput: orphan.phase === "waiting_input",
+        updatedAt: orphan.updatedAt || Date.now()
+      });
+
+      if (orphan.children && orphan.children.size > 0) {
+        for (const [gcId, gc] of orphan.children.entries()) {
+          state.childToRoot.set(gcId, rootId);
+          root.children.set(gcId, gc);
+        }
+      }
+
+      if (orphan.workStartMs && (!root.workStartMs || orphan.workStartMs < root.workStartMs)) {
+        root.workStartMs = orphan.workStartMs;
+      }
+
+      state.sessions.delete(childId);
+      if (state.selectedSessionId === childId) state.selectedSessionId = rootId;
+      if (state.userPinnedSessionId === childId) state.userPinnedSessionId = rootId;
+    }
+  }
+
+  function getActiveChildrenInfo(root) {
+    if (!root) return { count: 0, latest: null, anyWaitingInput: false };
+    const activeIds = new Set();
+    let latest = null;
+    let anyWaitingInput = false;
+
+    if (root.children) {
+      for (const [cid, c] of root.children.entries()) {
+        const isChildBusy =
+          c.phase === "thinking" ||
+          c.phase === "working" ||
+          c.phase === "waiting_input" ||
+          c.phase === "waiting_bg";
+        if (isChildBusy) {
+          activeIds.add(cid);
+          if (c.waitingInput || c.phase === "waiting_input") anyWaitingInput = true;
+          if (!latest || (c.updatedAt || 0) > (latest.updatedAt || 0)) latest = c;
+        }
+      }
+    }
+
+    if (Array.isArray(root.lsActiveChildIds)) {
+      for (const cid of root.lsActiveChildIds) {
+        if (cid) activeIds.add(cid);
+      }
+    }
+
+    return { count: activeIds.size, latest, anyWaitingInput };
+  }
+
+  function syncWatchedRoots() {
+    const roots = [];
+    for (const s of state.sessions.values()) {
+      if (s.host === "local" && s.phase === "waiting_bg") {
+        roots.push(s.id);
+      }
+    }
+    roots.sort();
+    const sig = roots.join(",");
+    if (sig !== state.watchedRootsSig) {
+      state.watchedRootsSig = sig;
+      postHost({ type: "watchRoots", rootIds: roots });
+    }
+  }
+
+  function commitSessionDone(s) {
+    if (!s) return;
+    cancelPendingDone(s);
+    const now = Date.now();
+    const doneTime = s.pendingDoneAtMs || now;
+    if (s.workStartMs > 0) {
+      s.lastWorkMs = Math.max(1000, doneTime - s.workStartMs);
+    }
+    s.phase = "done";
+    s.doneAtMs = doneTime;
+    s.waitingBgFromFullyIdleFalse = false;
+    s.bgEnteredAtMs = 0;
+    s.activeBgTaskCount = 0;
+    s.lsActiveChildIds = [];
+    s.lsIdleStreak = 0;
+    s.firedMilestones.clear();
+    const matchingWin = findMatchingWindowForHost(s.host);
+    s.seen = matchingWin ? !!matchingWin.active : state.agyForeground;
+    s.toolName = "";
+    s.detailKind = "";
+
+    if (s.pendingDoneWasActive && !s.seen) {
+      playChime("done");
+      triggerRippleAndNudge();
+    }
+
+    if (!state.userPinnedSessionId || !isSessionActive(state.sessions.get(state.userPinnedSessionId), now)) {
+      state.selectedSessionId = s.id;
+    }
+    syncWatchedRoots();
+    renderAll();
+  }
+
+  function schedulePendingDone(s, wasActive, now) {
+    if (!s) return;
+    cancelPendingDone(s);
+    s.phase = "pending_done";
+    s.pendingDoneWasActive = !!wasActive;
+    s.pendingDoneAtMs = now;
+    const seq = s.pendingDoneSeq;
+    syncWatchedRoots();
+
+    s.pendingDoneTimer = setTimeout(() => {
+      s.pendingDoneTimer = null;
+      if (s.phase !== "pending_done" || s.pendingDoneSeq !== seq) return;
+
+      const childInfo = getActiveChildrenInfo(s);
+      if (childInfo.count > 0) {
+        s.phase = "waiting_bg";
+        s.bgEnteredAtMs = s.bgEnteredAtMs || Date.now();
+        s.lsIdleStreak = 0;
+        syncWatchedRoots();
+        renderAll();
+        return;
+      }
+
+      if (s.host === "local" && window.chrome && window.chrome.webview) {
+        postHost({ type: "verifyIdle", rootId: s.id, verifySeq: seq });
+        s.pendingDoneFallbackTimer = setTimeout(() => {
+          s.pendingDoneFallbackTimer = null;
+          if (s.phase === "pending_done" && s.pendingDoneSeq === seq) {
+            commitSessionDone(s);
+          }
+        }, VERIFY_IDLE_FALLBACK_MS);
+      } else {
+        commitSessionDone(s);
+      }
+    }, DONE_CONFIRM_GRACE_MS);
+  }
+
+  function handleSessionTreeStatus(msg) {
+    if (!msg || !msg.rootId) return;
+    const s = state.sessions.get(msg.rootId);
+    if (!s) return;
+
+    const now = Date.now();
+    const hasSeq = typeof msg.verifySeq === "number" && msg.verifySeq > 0;
+
+    if (!msg.lsAvailable) {
+      if (hasSeq && s.phase === "pending_done" && s.pendingDoneSeq === msg.verifySeq) {
+        commitSessionDone(s);
+      }
+      return;
+    }
+
+    const rootRunning =
+      msg.rootRunState === "RUN_STATE_RUNNING" || msg.rootRunState === "RUN_STATE_CANCELLING";
+    const activeChildIds = Array.isArray(msg.activeChildIds) ? msg.activeChildIds : [];
+    const activeChildSet = new Set(activeChildIds);
+    s.lsActiveChildIds = activeChildIds;
+
+    // Reconcile local child map against authoritative ConversationService state
+    if (s.children) {
+      for (const [cid, c] of s.children.entries()) {
+        if (!activeChildSet.has(cid) && now - (c.updatedAt || 0) > 3000) {
+          c.phase = "done";
+          c.waitingInput = false;
+        }
+      }
+    }
+
+    if (hasSeq && s.phase === "pending_done" && s.pendingDoneSeq === msg.verifySeq) {
+      if (rootRunning || activeChildIds.length > 0) {
+        cancelPendingDone(s);
+        s.phase = "waiting_bg";
+        s.bgEnteredAtMs = s.bgEnteredAtMs || now;
+        s.lsIdleStreak = 0;
+        syncWatchedRoots();
+        renderAll();
+      } else {
+        commitSessionDone(s);
+      }
+      return;
+    }
+
+    if (s.phase === "waiting_bg") {
+      if (rootRunning || activeChildIds.length > 0) {
+        s.lsIdleStreak = 0;
+      } else {
+        s.lsIdleStreak = (s.lsIdleStreak || 0) + 1;
+        // Only auto-resolve when waiting_bg was NOT triggered by an explicit fullyIdle:false
+        // (background shell commands can keep fullyIdle:false even while conversation runState is idle).
+        if (!s.waitingBgFromFullyIdleFalse && s.lsIdleStreak >= 2 && s.activeBgTaskCount === 0) {
+          schedulePendingDone(s, true, now);
+        }
+      }
+      renderAll();
+    }
   }
 
   function cleanSingleLine(raw, maxLen) {
@@ -393,11 +661,136 @@
     const ev = normalizeHookEvent(rawEv);
     const now = Date.now();
     const host = ev.host ? String(ev.host).trim() : "local";
-    const s = getOrCreateSession(ev.conversationId, host);
+    const cid = ev.conversationId ? String(ev.conversationId).trim() : "default";
+    const name = ev.hookEventName || "";
+
+    // 1. Register parent-child links from ConversationService metadata or transcript scan
+    if (ev.rootConversationId && String(ev.rootConversationId).trim() !== cid) {
+      linkChildToRoot(cid, String(ev.rootConversationId).trim(), host);
+    } else if (ev.parentConversationId && String(ev.parentConversationId).trim() !== cid) {
+      linkChildToRoot(cid, String(ev.parentConversationId).trim(), host);
+    }
+
+    if (Array.isArray(ev.spawnedChildren)) {
+      const completedSet = new Set(Array.isArray(ev.completedChildren) ? ev.completedChildren : []);
+      const parentRoot = getOrCreateSession(resolveRootId(cid), host);
+      for (const childId of ev.spawnedChildren) {
+        if (!childId) continue;
+        const cleanChild = String(childId).trim();
+        linkChildToRoot(cleanChild, cid, host);
+        if (!parentRoot.children.has(cleanChild)) {
+          parentRoot.children.set(cleanChild, {
+            id: cleanChild,
+            phase: completedSet.has(cleanChild) ? "done" : "working",
+            toolName: "",
+            toolDetail: "",
+            focusText: "",
+            waitingInput: false,
+            updatedAt: now
+          });
+        }
+      }
+      if (completedSet.size > 0) {
+        for (const doneChildId of completedSet) {
+          const existing = parentRoot.children.get(doneChildId);
+          if (existing && now - (existing.updatedAt || 0) > 1000) {
+            existing.phase = "done";
+            existing.waitingInput = false;
+          }
+        }
+      }
+    }
+
+    const rootId = resolveRootId(cid);
+    const isChildEvent = rootId !== cid;
+
+    // 2. Fold subagent / child conversation lifecycle into its root session
+    if (isChildEvent) {
+      const root = getOrCreateSession(rootId, host);
+      root.updatedAt = now;
+      if (!root.workStartMs) root.workStartMs = now;
+
+      let child = root.children.get(cid);
+      if (!child) {
+        child = {
+          id: cid,
+          phase: "thinking",
+          toolName: "",
+          toolDetail: "",
+          focusText: "",
+          waitingInput: false,
+          updatedAt: now
+        };
+        root.children.set(cid, child);
+      }
+      child.updatedAt = now;
+      if (ev.focusText) child.focusText = ev.focusText;
+
+      if (name === "SessionStart" || name === "PreInvocation") {
+        child.phase = "thinking";
+        child.waitingInput = false;
+        if (root.phase === "pending_done" || root.phase === "idle" || root.phase === "done") {
+          cancelPendingDone(root);
+          root.phase = "waiting_bg";
+          root.bgEnteredAtMs = root.bgEnteredAtMs || now;
+          root.doneAtMs = 0;
+          root.seen = false;
+          root.lsIdleStreak = 0;
+        }
+      } else if (name === "PreToolUse") {
+        const tName = ev.toolName || "tool";
+        child.phase = tName === "ask_question" ? "waiting_input" : "working";
+        child.waitingInput = tName === "ask_question";
+        if (tName !== "update_focus" && tName !== "update_steps") {
+          child.toolName = tName;
+          child.toolDetail = ev.toolDetail || "";
+        }
+        if (root.phase === "pending_done" || root.phase === "idle" || root.phase === "done") {
+          cancelPendingDone(root);
+          root.phase = "waiting_bg";
+          root.bgEnteredAtMs = root.bgEnteredAtMs || now;
+          root.doneAtMs = 0;
+          root.seen = false;
+          root.lsIdleStreak = 0;
+        }
+        if (tName === "ask_question" && !state.agyForeground) {
+          playChime("milestone");
+          triggerRippleAndNudge();
+        }
+      } else if (name === "PostToolUse") {
+        child.waitingInput = false;
+        child.phase = ev.error ? "error" : "thinking";
+      } else if (name === "Stop") {
+        const childBusy = ev.fullyIdle === false || ev.continuationActive === true;
+        child.phase = childBusy ? "waiting_bg" : "done";
+        child.waitingInput = false;
+        // Subagent Stop NEVER triggers a Done chime or steals focus!
+        // If root was only waiting on children (not fullyIdle:false) and all children are now done,
+        // start the 2.0s pending_done grace window so normal parent wakeup cancels it cleanly.
+        if (
+          !childBusy &&
+          root.phase === "waiting_bg" &&
+          !root.waitingBgFromFullyIdleFalse &&
+          getActiveChildrenInfo(root).count === 0 &&
+          root.activeBgTaskCount === 0
+        ) {
+          schedulePendingDone(root, true, now);
+        }
+      }
+
+      syncWatchedRoots();
+      renderAll();
+      return;
+    }
+
+    // 3. Top-level root session handling
+    const s = getOrCreateSession(cid, host);
     s.updatedAt = now;
 
     if (ev.lastUserInput) {
       s.prompt = ev.lastUserInput;
+    } else if (ev.conversationTitle && !s.prompt) {
+      s.prompt = ev.conversationTitle;
     }
     if (ev.focusText) {
       s.focusText = ev.focusText;
@@ -410,15 +803,28 @@
       s.stepsDone = Number(ev.stepsDone) || 0;
       if (ev.currentStep) s.currentStep = ev.currentStep;
     }
-
-    const name = ev.hookEventName || "";
+    if (typeof ev.activeBgTaskCount === "number") {
+      s.activeBgTaskCount = Math.max(0, ev.activeBgTaskCount);
+    }
+    if (Array.isArray(ev.lsActiveChildIds)) {
+      s.lsActiveChildIds = ev.lsActiveChildIds.slice();
+    }
 
     if (name === "SessionStart") {
+      cancelPendingDone(s);
       s.phase = "idle";
+      s.waitingBgFromFullyIdleFalse = false;
       s.detailKind = "ready";
     } else if (name === "PreInvocation") {
       const invNum = Number(ev.invocationNum || 0);
-      if (s.phase !== "thinking" && s.phase !== "working" || invNum === 0) {
+      const continuingAsync = s.phase === "waiting_bg" || s.phase === "pending_done";
+      const alreadyActive = s.phase === "thinking" || s.phase === "working";
+      cancelPendingDone(s);
+      s.waitingBgFromFullyIdleFalse = false;
+      s.bgEnteredAtMs = 0;
+      s.lsIdleStreak = 0;
+
+      if (!continuingAsync && (!alreadyActive || invNum === 0)) {
         s.workStartMs = now;
         s.stepCount = 0;
         s.history = [];
@@ -427,6 +833,8 @@
         s.stepsDone = 0;
         s.stepsTotal = 0;
         s.currentStep = "";
+      } else if (!s.workStartMs) {
+        s.workStartMs = now;
       }
       s.phase = "thinking";
       s.doneAtMs = 0;
@@ -436,6 +844,10 @@
       // Preserve last meaningful focus/step/response instead of overwriting with generic noise!
       s.detailKind = "";
     } else if (name === "PreToolUse") {
+      cancelPendingDone(s);
+      s.waitingBgFromFullyIdleFalse = false;
+      s.bgEnteredAtMs = 0;
+      s.lsIdleStreak = 0;
       if (!s.workStartMs) s.workStartMs = now;
       const tName = ev.toolName || "tool";
       s.phase = tName === "ask_question" ? "waiting_input" : "working";
@@ -463,30 +875,62 @@
         s.detailKind = "";
       }
     } else if (name === "Stop") {
-      const wasActive = s.phase === "thinking" || s.phase === "working" || s.phase === "error";
-      if (s.workStartMs > 0) {
-        s.lastWorkMs = Math.max(1000, now - s.workStartMs);
-      }
-      s.phase = "done";
-      s.doneAtMs = now;
-      s.firedMilestones.clear();
-      // Only mark seen if the matching window is currently active in foreground
-      const matchingWin = findMatchingWindowForHost(s.host);
-      s.seen = matchingWin ? !!matchingWin.active : state.agyForeground;
-      s.toolName = "";
-      s.detailKind = "";
+      const wasActive =
+        s.phase === "thinking" ||
+        s.phase === "working" ||
+        s.phase === "waiting_bg" ||
+        s.phase === "pending_done" ||
+        s.phase === "waiting_input" ||
+        s.phase === "error";
+      const termReason = String(ev.terminationReason || "");
 
-      if (wasActive && !s.seen) {
-        playChime("done");
-        triggerRippleAndNudge();
+      if (termReason === "USER_CANCELED") {
+        cancelPendingDone(s);
+        s.phase = "idle";
+        s.waitingBgFromFullyIdleFalse = false;
+        s.bgEnteredAtMs = 0;
+        s.activeBgTaskCount = 0;
+        s.lsActiveChildIds = [];
+        s.lsIdleStreak = 0;
+        if (s.children) {
+          for (const c of s.children.values()) {
+            c.phase = "done";
+            c.waitingInput = false;
+          }
+        }
+        s.toolName = "";
+        s.detailKind = "";
+      } else {
+        const hasFullyIdleField = typeof ev.fullyIdle === "boolean";
+        const agySaysBusy = ev.fullyIdle === false || ev.continuationActive === true;
+        const lsSaysRootBusy = ev.lsAvailable === true && ev.lsRootRunning === true;
+        const lsSaysChildrenBusy = ev.lsAvailable === true && Number(ev.lsActiveChildCount || 0) > 0;
+        const localChildrenBusy = getActiveChildrenInfo(s).count > 0;
+        const transcriptBgBusy = !hasFullyIdleField && s.activeBgTaskCount > 0;
+
+        if (agySaysBusy || lsSaysRootBusy || lsSaysChildrenBusy || localChildrenBusy || transcriptBgBusy) {
+          cancelPendingDone(s);
+          s.phase = "waiting_bg";
+          s.waitingBgFromFullyIdleFalse = agySaysBusy;
+          s.bgEnteredAtMs = s.bgEnteredAtMs || now;
+          s.lsIdleStreak = 0;
+          s.doneAtMs = 0;
+          s.seen = false;
+          s.toolName = "";
+          s.detailKind = "";
+        } else {
+          schedulePendingDone(s, wasActive, now);
+        }
       }
     }
 
-    // Auto-focus newly urgent events (finished or asking for input), otherwise keep user's active pick
-    const isUrgent = name === "Stop" || (name === "PreToolUse" && (ev.toolName === "ask_question"));
+    // Auto-focus newly urgent events (asking for input), otherwise keep user's active pick
+    // Note: confirmed Done auto-focuses inside commitSessionDone()
+    const isUrgent = name === "PreToolUse" && ev.toolName === "ask_question";
     if (isUrgent || !state.userPinnedSessionId || !isSessionActive(state.sessions.get(state.userPinnedSessionId), now)) {
       state.selectedSessionId = s.id;
     }
+    syncWatchedRoots();
     renderAll();
   }
 
@@ -518,6 +962,10 @@
   function runDemo(phase) {
     const now = Date.now();
     const s = getOrCreateSession("demo-session", "local");
+    cancelPendingDone(s);
+    s.waitingBgFromFullyIdleFalse = false;
+    s.activeBgTaskCount = 0;
+    s.lsActiveChildIds = [];
     s.updatedAt = now;
     s.prompt =
       state.config.Language === "en"
@@ -584,7 +1032,14 @@
 
   function isSessionActive(s, now) {
     if (!s) return false;
-    if (s.phase === "thinking" || s.phase === "working" || s.phase === "waiting_input" || s.phase === "error") {
+    if (
+      s.phase === "thinking" ||
+      s.phase === "working" ||
+      s.phase === "waiting_bg" ||
+      s.phase === "pending_done" ||
+      s.phase === "waiting_input" ||
+      s.phase === "error"
+    ) {
       return true;
     }
     if (s.phase === "done" && !s.seen && s.doneAtMs > 0 && now - s.doneAtMs < MAX_WAIT_DISPLAY_MIN * 60000) {
@@ -602,7 +1057,7 @@
       const score = (x) =>
         x.phase === "waiting_input" ? 400 :
         (x.phase === "done" && !x.seen) ? 320 :
-        (x.phase === "working" || x.phase === "thinking") ? 280 :
+        (x.phase === "working" || x.phase === "thinking" || x.phase === "waiting_bg" || x.phase === "pending_done") ? 280 :
         x.phase === "error" ? 250 : 100;
       const diff = score(b) - score(a);
       return diff !== 0 ? diff : b.updatedAt - a.updatedAt;
@@ -641,6 +1096,10 @@
     if (!session || session.phase === "idle") return "idle";
     if (session.phase === "error") return "error";
     if (session.phase === "waiting_input") return "wait-warm";
+    if (session.phase === "waiting_bg") {
+      return getActiveChildrenInfo(session).anyWaitingInput ? "wait-warm" : "working";
+    }
+    if (session.phase === "pending_done") return "thinking";
     if (session.phase === "thinking") return "thinking";
     if (session.phase === "working") return "working";
     if (session.phase === "done") {
@@ -847,7 +1306,13 @@
     let sig = state.config.Language + "|" + state.agyWindows.length;
     for (const w of state.agyWindows) {
       const linked = findBestSessionForWindow(w);
-      const isWorking = linked && (linked.phase === "thinking" || linked.phase === "working" || linked.phase === "waiting_input");
+      const isWorking =
+        linked &&
+        (linked.phase === "thinking" ||
+          linked.phase === "working" ||
+          linked.phase === "waiting_bg" ||
+          linked.phase === "pending_done" ||
+          linked.phase === "waiting_input");
       const isDone =
         linked &&
         linked.phase === "done" &&
@@ -869,7 +1334,12 @@
 
     for (const w of state.agyWindows) {
       const linked = findBestSessionForWindow(w);
-      const isWorking = linked && (linked.phase === "thinking" || linked.phase === "working");
+      const isWorking =
+        linked &&
+        (linked.phase === "thinking" ||
+          linked.phase === "working" ||
+          linked.phase === "waiting_bg" ||
+          linked.phase === "pending_done");
       const isDone =
         linked &&
         linked.phase === "done" &&
@@ -955,7 +1425,11 @@
     let idx = 1;
     for (const s of active) {
       const isSel = primary && primary.id === s.id;
-      const isWork = s.phase === "working" || s.phase === "thinking";
+      const isWork =
+        s.phase === "working" ||
+        s.phase === "thinking" ||
+        s.phase === "waiting_bg" ||
+        s.phase === "pending_done";
       const isDone = s.phase === "done";
       const isAsk = s.phase === "waiting_input";
       const isErr = s.phase === "error";
@@ -1079,32 +1553,75 @@
       elActivityText.textContent = t("idleActivity");
       elStepBarWrap.classList.add("hidden");
       elHistoryRow.classList.add("hidden");
-    } else if (s.phase === "thinking" || s.phase === "working" || s.phase === "waiting_input" || s.phase === "error") {
+    } else if (
+      s.phase === "thinking" ||
+      s.phase === "working" ||
+      s.phase === "waiting_bg" ||
+      s.phase === "pending_done" ||
+      s.phase === "waiting_input" ||
+      s.phase === "error"
+    ) {
       const elapsed = s.workStartMs ? now - s.workStartMs : 0;
-      const isAsk = s.phase === "waiting_input";
+      const childInfo = getActiveChildrenInfo(s);
+      const isBgWait = s.phase === "waiting_bg";
+      const isAsk = s.phase === "waiting_input" || (isBgWait && childInfo.anyWaitingInput);
+      const activeSubCount = childInfo.count;
+      const activeBgCount = s.activeBgTaskCount || 0;
+      const totalBgItems = activeSubCount + activeBgCount;
+
       const badge =
         s.phase === "error"
           ? "ERR"
           : isAsk
           ? "ASK"
+          : isBgWait
+          ? activeSubCount > 0
+            ? "AGENT"
+            : "BG"
           : s.stepsTotal > 0
           ? `${s.stepsDone}/${s.stepsTotal}`
           : s.responsePreview
           ? "SYNC"
           : TOOL_BADGES[s.toolName] || "WORK";
 
-      const label =
-        s.phase === "error"
-          ? t("errorLabel")
-          : isAsk
-          ? t("askPill")
-          : s.currentStep
-          ? `${s.stepsDone}/${s.stepsTotal} ${s.currentStep}`
-          : s.toolName
-          ? getToolLabel(s.toolName)
-          : t("thinkingLabel");
+      let label;
+      if (s.phase === "error") {
+        label = t("errorLabel");
+      } else if (isAsk) {
+        label = t("askPill");
+      } else if (isBgWait) {
+        if (activeSubCount > 0) {
+          label = activeSubCount > 1 ? t("subagentLabelCount", { n: activeSubCount }) : t("subagentLabel");
+        } else if (activeBgCount > 1) {
+          label = t("bgWaitingLabelCount", { n: activeBgCount });
+        } else {
+          label = t("bgWaitingLabel");
+        }
+      } else if (s.currentStep) {
+        label = `${s.stepsDone}/${s.stepsTotal} ${s.currentStep}`;
+      } else if (s.toolName) {
+        label = getToolLabel(s.toolName);
+      } else {
+        label = t("thinkingLabel");
+      }
 
-      const detail = resolveLiveDetail(s);
+      let detail = resolveLiveDetail(s);
+      if (isBgWait) {
+        if (childInfo.latest) {
+          const childStep =
+            childInfo.latest.focusText ||
+            (childInfo.latest.toolName
+              ? formatHistoryItem({ toolName: childInfo.latest.toolName, detail: childInfo.latest.toolDetail })
+              : "");
+          detail = childStep
+            ? t("subagentDetailActive", { detail: childStep })
+            : t("subagentDetail", { n: activeSubCount });
+        } else if (activeSubCount > 0) {
+          detail = t("subagentDetail", { n: activeSubCount });
+        } else {
+          detail = s.focusText || s.currentStep || t("bgWaitingDetail");
+        }
+      }
 
       elCapsuleLabel.textContent = hostPrefix + label;
       elCapsuleTimer.textContent = formatDuration(elapsed);
@@ -1121,11 +1638,25 @@
         elCharSpeech.classList.add("hidden");
       }
 
-      elCardStatePill.textContent = hostPrefix + (s.phase === "error" ? t("errorPill") : isAsk ? t("askPill") : t("workingPill"));
+      const cardPillText =
+        s.phase === "error"
+          ? t("errorPill")
+          : isAsk
+          ? t("askPill")
+          : isBgWait
+          ? activeSubCount > 0
+            ? t("subagentPill", { n: activeSubCount })
+            : t("bgWaitingPill")
+          : t("workingPill");
+
+      elCardStatePill.textContent = hostPrefix + cardPillText;
       elTileWork.classList.add("active");
       elTileWait.classList.remove("active");
       elWorkTimerVal.textContent = formatDuration(elapsed);
-      elWorkTimerSub.textContent = t("tileWorkSteps", { n: s.stepCount });
+      elWorkTimerSub.textContent =
+        totalBgItems > 0
+          ? t("tileWorkStepsWithBg", { n: s.stepCount, bg: totalBgItems })
+          : t("tileWorkSteps", { n: s.stepCount });
       elWaitTimerVal.textContent = "--:--";
       elWaitTimerVal.classList.add("muted");
       elWaitTimerSub.textContent = t("tileWaitWorking");
@@ -1207,7 +1738,14 @@
 
     let needsWatch = false;
     for (const sess of state.sessions.values()) {
-      if (sess.phase === "thinking" || sess.phase === "working" || sess.phase === "error") {
+      if (
+        sess.phase === "thinking" ||
+        sess.phase === "working" ||
+        sess.phase === "waiting_bg" ||
+        sess.phase === "pending_done" ||
+        sess.phase === "waiting_input" ||
+        sess.phase === "error"
+      ) {
         needsWatch = true;
         break;
       }
@@ -1473,6 +2011,8 @@
         renderAll();
       } else if (msg.type === "hookEvent") {
         handleHookEvent(msg.event);
+      } else if (msg.type === "sessionTreeStatus") {
+        handleSessionTreeStatus(msg);
       } else if (msg.type === "agyFocus") {
         state.agyForeground = !!msg.foreground;
         if (state.agyForeground) {
@@ -1533,4 +2073,16 @@
       }
     }
   }, 1000);
+
+  if (typeof globalThis !== "undefined" && globalThis.__PERI_TEST__) {
+    globalThis.__PERI_TEST_API__ = {
+      state,
+      handleHookEvent,
+      handleSessionTreeStatus,
+      getActiveChildrenInfo,
+      getActiveSessions,
+      resolveRootId,
+      DONE_CONFIRM_GRACE_MS
+    };
+  }
 })();

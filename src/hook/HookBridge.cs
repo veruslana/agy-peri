@@ -56,7 +56,6 @@ namespace AgyPeriHook
                 Dictionary<string, object> compact = BuildCompactEvent(payload, hookEventName, serializer);
                 string compactJson = serializer.Serialize(compact);
 
-                // Dry-run mode for automated testing: emit compact event JSON to stderr without IPC/spawning
                 bool isDryRun = false;
                 if (args != null)
                 {
@@ -76,6 +75,19 @@ namespace AgyPeriHook
                 }
                 else
                 {
+                    // Attach local Language Server endpoint ONLY for in-memory Named Pipe IPC
+                    // (never written to pending_events.jsonl on disk and never emitted in --dry-run).
+                    string pipeJson = compactJson;
+                    string lsAddr = Environment.GetEnvironmentVariable("ANTIGRAVITY_LS_ADDRESS");
+                    string lsToken = Environment.GetEnvironmentVariable("ANTIGRAVITY_CSRF_TOKEN");
+                    if (!string.IsNullOrEmpty(lsAddr) && !string.IsNullOrEmpty(lsToken))
+                    {
+                        Dictionary<string, object> pipeEnvelope = new Dictionary<string, object>(compact);
+                        pipeEnvelope["_lsAddr"] = lsAddr;
+                        pipeEnvelope["_lsToken"] = lsToken;
+                        pipeJson = serializer.Serialize(pipeEnvelope);
+                    }
+
                     bool daemonRunning = IsDaemonRunning();
                     if (!daemonRunning)
                     {
@@ -84,7 +96,7 @@ namespace AgyPeriHook
                     }
                     else
                     {
-                        if (!TrySendPipe(compactJson))
+                        if (!TrySendPipe(pipeJson))
                         {
                             WritePendingEvent(compactJson);
                         }
@@ -133,6 +145,7 @@ namespace AgyPeriHook
             CopyField(src, ev, "stepIdx");
             CopyField(src, ev, "terminationReason");
             CopyField(src, ev, "fullyIdle");
+            CopyField(src, ev, "continuationActive");
             CopyField(src, ev, "error");
             CopyField(src, ev, "cwd");
 
@@ -185,28 +198,62 @@ namespace AgyPeriHook
                 src.ContainsKey("transcriptPath") && src["transcriptPath"] != null)
             {
                 string tpath = src["transcriptPath"].ToString();
-                string snippet = ReadLatestAssistantSnippet(tpath, serializer);
-                if (!string.IsNullOrEmpty(snippet))
-                {
-                    ev["responsePreview"] = snippet;
-                }
+                string toolNameForScan = ev.ContainsKey("toolName") && ev["toolName"] != null ? ev["toolName"].ToString() : "";
+                bool needAsyncScan =
+                    eventName == "Stop" ||
+                    eventName == "PreInvocation" ||
+                    (eventName == "PostToolUse" && IsAsyncLifecycleTool(toolNameForScan));
+                InspectTranscriptTail(tpath, serializer, ev, needAsyncScan);
             }
 
             return ev;
         }
 
-        private static string ReadLatestAssistantSnippet(string transcriptPath, JavaScriptSerializer serializer)
+        private static bool IsAsyncLifecycleTool(string toolName)
+        {
+            if (string.IsNullOrEmpty(toolName)) return false;
+            return toolName == "invoke_subagent" ||
+                   toolName == "run_command" ||
+                   toolName == "run_workflow" ||
+                   toolName == "swarm" ||
+                   toolName == "schedule" ||
+                   toolName == "manage_subagents" ||
+                   toolName == "manage_task";
+        }
+
+        private static readonly Regex RxSubagentCreatedId = new Regex(
+            @"\\?""conversationId\\?""\s*:\s*\\?""([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\\?""",
+            RegexOptions.Compiled);
+
+        private static readonly Regex RxSenderUuid = new Regex(
+            @"sender=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?![/\w-])",
+            RegexOptions.Compiled);
+
+        private static readonly Regex RxBgTaskStart = new Regex(
+            @"Tool is running as a background task with task id:\s*([A-Za-z0-9_./-]+)",
+            RegexOptions.Compiled);
+
+        private static readonly Regex RxBgTaskDone = new Regex(
+            @"Task id \\?""([^""\\]+)\\?"" (?:finished|was canceled|was cancelled|exited|failed)|Task \\?""([^""\\]+)\\?"" (?:cancelled|canceled|killed)|sender=([0-9a-fA-F-]{36}/task-[0-9]+)",
+            RegexOptions.Compiled);
+
+        private static void InspectTranscriptTail(
+            string transcriptPath,
+            JavaScriptSerializer serializer,
+            Dictionary<string, object> ev,
+            bool extractAsyncState)
         {
             try
             {
-                if (string.IsNullOrEmpty(transcriptPath) || !File.Exists(transcriptPath)) return "";
+                if (string.IsNullOrEmpty(transcriptPath) || !File.Exists(transcriptPath)) return;
 
                 byte[] tailBytes;
                 using (FileStream fs = new FileStream(transcriptPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 {
                     long len = fs.Length;
-                    int toRead = (int)Math.Min(len, 48 * 1024);
-                    if (toRead <= 0) return "";
+                    int maxBytes = extractAsyncState ? 256 * 1024 : 48 * 1024;
+                    int toRead = (int)Math.Min(len, maxBytes);
+                    if (toRead <= 0) return;
                     fs.Seek(len - toRead, SeekOrigin.Begin);
                     tailBytes = new byte[toRead];
                     int offset = 0;
@@ -221,6 +268,7 @@ namespace AgyPeriHook
                 string tailText = Encoding.UTF8.GetString(tailBytes);
                 string[] lines = tailText.Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
 
+                // 1. Backward pass: latest assistant response preview (stops at USER_INPUT)
                 for (int i = lines.Length - 1; i >= 0; i--)
                 {
                     string line = lines[i].Trim();
@@ -244,15 +292,114 @@ namespace AgyPeriHook
                             string cleaned = CleanMarkdownSnippet(obj["content"].ToString(), 115);
                             if (cleaned.Length >= 4)
                             {
-                                return cleaned;
+                                ev["responsePreview"] = cleaned;
+                                break;
                             }
                         }
                     }
                     catch { }
                 }
+
+                if (!extractAsyncState) return;
+
+                // 2. Forward pass: extract spawned subagents & unfinished non-daemon background tasks
+                List<string> spawnedChildren = new List<string>();
+                HashSet<string> spawnedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                HashSet<string> completedChildren = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                HashSet<string> runningBgTasks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                bool prevPlannerHadDaemon = false;
+
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i].Trim();
+                    if (!line.StartsWith("{") || !line.EndsWith("}")) continue;
+
+                    if (line.IndexOf("All your subagents and background tasks have been stopped due to server restart", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        spawnedChildren.Clear();
+                        spawnedSet.Clear();
+                        completedChildren.Clear();
+                        runningBgTasks.Clear();
+                        prevPlannerHadDaemon = false;
+                        continue;
+                    }
+
+                    if (line.IndexOf("\"PLANNER_RESPONSE\"", StringComparison.Ordinal) >= 0)
+                    {
+                        prevPlannerHadDaemon = line.IndexOf("IsDaemon", StringComparison.Ordinal) >= 0 &&
+                                               line.IndexOf("true", StringComparison.OrdinalIgnoreCase) >= 0;
+                        continue;
+                    }
+
+                    if (line.IndexOf("Created the following subagent:", StringComparison.Ordinal) >= 0)
+                    {
+                        MatchCollection mc = RxSubagentCreatedId.Matches(line);
+                        foreach (Match m in mc)
+                        {
+                            string cid = m.Groups[1].Value;
+                            if (spawnedSet.Add(cid))
+                            {
+                                spawnedChildren.Add(cid);
+                            }
+                            completedChildren.Remove(cid);
+                        }
+                    }
+
+                    if (line.IndexOf("Tool is running as a background task with task id:", StringComparison.Ordinal) >= 0)
+                    {
+                        if (!prevPlannerHadDaemon)
+                        {
+                            Match tm = RxBgTaskStart.Match(line);
+                            if (tm.Success)
+                            {
+                                string tid = tm.Groups[1].Value.TrimEnd('\\', '"', ',', '.', ';');
+                                if (tid.Length > 0) runningBgTasks.Add(tid);
+                            }
+                        }
+                    }
+
+                    if (line.IndexOf("\"SYSTEM_MESSAGE\"", StringComparison.Ordinal) >= 0 ||
+                        line.IndexOf("cancelled", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        line.IndexOf("canceled", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        line.IndexOf("killed", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        MatchCollection smc = RxSenderUuid.Matches(line);
+                        foreach (Match sm in smc)
+                        {
+                            string cid = sm.Groups[1].Value;
+                            if (spawnedSet.Contains(cid))
+                            {
+                                completedChildren.Add(cid);
+                            }
+                        }
+
+                        MatchCollection tmc = RxBgTaskDone.Matches(line);
+                        foreach (Match tm in tmc)
+                        {
+                            string tid = tm.Groups[1].Success ? tm.Groups[1].Value
+                                       : tm.Groups[2].Success ? tm.Groups[2].Value
+                                       : tm.Groups[3].Success ? tm.Groups[3].Value : "";
+                            if (tid.Length > 0)
+                            {
+                                runningBgTasks.Remove(tid);
+                            }
+                        }
+                    }
+                }
+
+                if (spawnedChildren.Count > 0)
+                {
+                    ev["spawnedChildren"] = spawnedChildren.ToArray();
+                }
+                if (completedChildren.Count > 0)
+                {
+                    string[] compArr = new string[completedChildren.Count];
+                    completedChildren.CopyTo(compArr);
+                    ev["completedChildren"] = compArr;
+                }
+                ev["activeBgTaskCount"] = runningBgTasks.Count;
             }
             catch { }
-            return "";
         }
 
         private static string CleanMarkdownSnippet(string raw, int maxLen)
