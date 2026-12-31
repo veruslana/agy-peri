@@ -2,6 +2,9 @@
 bin/*.exe
 bin/*.dll
 bin/*.pdb
+bin/agy-peri
+bin/agy-peri-hook
+dist/
 vendor/webview2/*.nupkg
 vendor/webview2/extracted/
 .peri-userdata/

@@ -87,6 +87,7 @@
     "trayDemoWait5": "完工等待 5 分钟 (提醒态)",
     "trayDemoError": "工具报错态",
     "trayStartup": "开机自动启动",
+    "trayStartupMac": "开机自动启动",
     "trayQuit": "退出 Peri",
     "winSection": "AGY 窗口 ({n})",
     "winLocal": "本机",

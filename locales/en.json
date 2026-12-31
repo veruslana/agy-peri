@@ -87,6 +87,7 @@
     "trayDemoWait5": "Waiting 5m (Reminder)",
     "trayDemoError": "Tool Error",
     "trayStartup": "Launch at Windows Startup",
+    "trayStartupMac": "Launch at Login",
     "trayQuit": "Quit Peri",
     "winSection": "AGY Windows ({n})",
     "winLocal": "LOCAL",

@@ -5,6 +5,7 @@ on:
     branches: [main, master]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -37,15 +38,60 @@ jobs:
           }
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/agy-peri-win-x64.zip" -Force
 
-      - name: Upload artifact
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: agy-peri-win-x64
           path: dist/agy-peri-win-x64.zip
 
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Peri macOS universal binaries (arm64 + x86_64)
+        run: bash ./build-macos.sh --universal
+
+      - name: Run macOS automated tests
+        run: bash ./test-macos.sh
+
+      - name: Stage macOS release bundle
+        run: |
+          stage="dist/agy-peri-macos"
+          mkdir -p "$stage/macos" "$stage/bin"
+          for f in plugin.json README.md README.en.md LICENSE Install-macOS.command Uninstall-macOS.command build-macos.sh install-macos.sh uninstall-macos.sh; do
+            [ -f "$f" ] && cp -f "$f" "$stage/$f"
+          done
+          cp -f macos/hooks.macos.json "$stage/macos/hooks.macos.json"
+          cp -f bin/agy-peri bin/agy-peri-hook "$stage/bin/"
+          chmod +x "$stage/bin/agy-peri" "$stage/bin/agy-peri-hook" "$stage/Install-macOS.command" "$stage/Uninstall-macOS.command" "$stage/install-macos.sh" "$stage/uninstall-macos.sh" "$stage/build-macos.sh"
+          for d in assets ui skins locales remote; do
+            [ -d "$d" ] && cp -R "$d" "$stage/$d"
+          done
+          (cd dist && zip -rq agy-peri-macos-universal.zip agy-peri-macos)
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-peri-macos-universal
+          path: dist/agy-peri-macos-universal.zip
+
+  release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release bundles
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
       - name: Publish GitHub Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/agy-peri-win-x64.zip
+          files: |
+            release-assets/agy-peri-win-x64.zip
+            release-assets/agy-peri-macos-universal.zip
           generate_release_notes: true

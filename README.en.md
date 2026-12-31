@@ -5,7 +5,7 @@
 <h1 align="center">Peri (<code>agy-peri</code>)</h1>
 
 <p align="center">
-  A lightweight transparent floating companion &amp; animated desktop pet plugin for Google Antigravity on Windows
+  A lightweight transparent floating companion &amp; animated desktop pet plugin for Google Antigravity on Windows &amp; macOS
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
 ## Features
 
 - **Auto Visibility**: Automatically hides while Antigravity is focused in the foreground and surfaces when minimized or in the background (with an Always On Top option in settings).
-- **Non-Intrusive &amp; Click-Through**: Native Win32 `WS_EX_NOACTIVATE` and `WM_NCHITTEST` pass-through so transparent areas never steal keyboard focus or block clicks.
+- **Non-Intrusive &amp; Click-Through**: Native Win32 `WS_EX_NOACTIVATE` + `WM_NCHITTEST` on Windows and native `NSPanel (.nonactivatingPanel)` + hit-rect click-through on macOS so transparent areas never steal keyboard focus or block clicks.
 - **Two-Phase Timer &amp; Reminders**:
   - **Work Time**: Counts up live while AGY is running and freezes on completion with a subtle chime.
   - **Since Done**: Counts upward from `00:00` after completion, shifting color temperature (`Emerald → Amber → Coral`) with configurable milestone chimes (`3m / 5m / 10m / 15m / 20m`) until you return to AGY.
@@ -37,13 +37,32 @@
   - Ships with **Obsidian** (dark capsule), **Aurora** (light capsule), and the 6-state animated **Peri** character skin (idle, thinking, working, done, waiting, error).
   - In character mode, hovering the character triggers interactive motion and multi-monitor dragging; hovering the foot pill (`▴`) expands the detail card.
   - Skins, reminders, language, and visibility settings live inside the top-right `⚙` panel.
-- **Zero External Dependencies**: Built with Windows' built-in `.NET Framework 4.x` and `WebView2CompositionControl` (~1 MB). No Electron, Node.js, Rust, or Python required.
+- **Zero External Dependencies**: Built with Windows' built-in `.NET Framework 4.x` + `WebView2CompositionControl` on Windows and native Swift + `AppKit` + `WKWebView` on macOS. No Electron, Node.js, Rust, or Python required.
 
 ---
 
 ## Installation
 
-### Build &amp; Install from Source (Windows 10 / 11)
+### Option 1: Download Prebuilt Releases (Recommended — No Compiler Needed)
+
+Download the archive for your OS from [Releases](https://github.com/veruslana/agy-peri/releases) and extract it:
+
+- **macOS (Universal — Apple Silicon &amp; Intel)**: Download `agy-peri-macos-universal.zip`, extract, and double-click `Install-macOS.command` (or run `./install-macos.sh --launch`). No Xcode required.
+- **Windows (x64)**: Download `agy-peri-win-x64.zip`, extract, and double-click `install.bat`.
+
+### Option 2: Build &amp; Install from Source
+
+#### macOS (Apple Silicon &amp; Intel)
+
+```bash
+git clone https://github.com/veruslana/agy-peri.git
+cd agy-peri
+./install-macos.sh --launch
+```
+
+`install-macos.sh` compiles native `bin/agy-peri` and `bin/agy-peri-hook` using macOS `swiftc`, installs the plugin into `~/.gemini/config/plugins/agy-peri`, and launches the menu bar item and floating overlay.
+
+#### Windows (Windows 10 / 11)
 
 ```powershell
 git clone https://github.com/veruslana/agy-peri.git
@@ -53,18 +72,10 @@ cd agy-peri
 
 `install.bat` compiles with Windows' built-in `csc.exe`, fetches the official WebView2 SDK assemblies, installs the plugin into `%USERPROFILE%\.gemini\config\plugins\agy-peri`, and launches it.
 
-### From Releases
-
-Download `agy-peri-win-x64.zip` from [Releases](https://github.com/veruslana/agy-peri/releases), extract it, and run `install.bat`.
-
 ### Uninstall
 
-Run `uninstall.bat` or:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\uninstall-plugin.ps1
-```
-Pass `-PurgeConfig` to also remove `%LOCALAPPDATA%\AgyPeri`.
+- **macOS**: Double-click `Uninstall-macOS.command`, or run `./uninstall-macos.sh` (pass `--purge-config` to also remove `~/Library/Application Support/AgyPeri`).
+- **Windows**: Double-click `uninstall.bat`, or run `powershell -ExecutionPolicy Bypass -File .\uninstall-plugin.ps1` (pass `-PurgeConfig` to also remove `%LOCALAPPDATA%\AgyPeri`).
 
 ---
 
@@ -146,8 +157,9 @@ Whether a remote session runs in its own SSH window or inside the main Antigravi
 
 ## Requirements
 
-- Windows 10 / 11 (x64) with built-in `.NET Framework 4.7.2+` and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
-- Uses Antigravity's official `hooks.json` lifecycle contract and a local Windows Named Pipe (`\\.\pipe\AgyPeriEvents`).
+- **Windows**: Windows 10 / 11 (x64) with built-in `.NET Framework 4.7.2+` and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+- **macOS**: macOS 13+ (Apple Silicon / Intel) with Xcode or Xcode Command Line Tools (`xcode-select --install`). Optional Accessibility permission enables full multi-window title detection and exact window raising.
+- Uses Antigravity's official `hooks.json` lifecycle contract and local IPC (Windows Named Pipe `\\.\pipe\AgyPeriEvents` / macOS Unix Domain Socket).
 
 ## License
 
