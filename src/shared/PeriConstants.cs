@@ -2,7 +2,7 @@ namespace AgyPeriShared
 {
     internal static class PeriConstants
     {
-        public const string AppVersion = "0.1.1";
+        public const string AppVersion = "0.2.0";
         public const string AppName = "Peri";
         public const string ProcessName = "agy-peri";
         public const string HostExeName = "agy-peri.exe";

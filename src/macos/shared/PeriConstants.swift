@@ -1,7 +1,7 @@
 import Foundation
 
 enum PeriConstants {
-    static let appVersion = "0.1.1"
+    static let appVersion = "0.2.0"
     static let appName = "Peri"
     static let processName = "agy-peri"
     static let hostBinaryName = "agy-peri"
