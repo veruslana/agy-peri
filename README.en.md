@@ -163,4 +163,6 @@ Whether a remote session runs in its own SSH window or inside the main Antigravi
 
 ## License
 
-[MIT](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
+[MIT + No Capture License (MITNC-1.1)](LICENSE)
